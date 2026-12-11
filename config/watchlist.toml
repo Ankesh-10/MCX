@@ -1,0 +1,29 @@
+# What the app tracks. Set enabled = false to pause an item without deleting it.
+# More items get added from the Tracking page later; this file is the starting set.
+
+[instruments.mcx_aluminium]
+source = "mcx"
+symbol = "ALUMINIUM"
+enabled = true
+
+[instruments.mcx_copper]
+source = "mcx"
+symbol = "COPPER"
+enabled = false
+
+[instruments.mcx_zinc]
+source = "mcx"
+symbol = "ZINC"
+enabled = false
+
+[instruments.mcx_lead]
+source = "mcx"
+symbol = "LEAD"
+enabled = false
+
+[instruments.mcx_nickel]
+source = "mcx"
+symbol = "NICKEL"
+enabled = false
+
+# Yahoo / FRED / news entries are added in build phase 1.

@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Data stays on this PC only (keep folder placeholders and the curated events list)
+data/*
+!data/raw/
+!data/exports/
+data/raw/*
+data/exports/*
+!data/**/.gitkeep
+!data/events_seed.csv
+*.db
+*.db-journal
+*.sqlite
+
+# Logs
+logs/*
+!logs/.gitkeep
+
+# Local secrets and editor/OS files
+.env
+.streamlit/secrets.toml
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
