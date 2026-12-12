@@ -39,7 +39,27 @@ Decimal phases appear between their surrounding integers in numeric order.
   2. Every v1 source (MCX spot via mcx-data, MCX bhavcopy, the Yahoo tickers for USD/INR, Hindalco, NALCO, Vedanta, Nifty Metal and Nifty 50, Google News RSS, and the RBI, PIB and SEBI RSS feeds) has a saved raw sample and a short data note. Each note records columns, units, earliest date, rows per day and quirks, including the spot location changes, whether spot has one price or OHLC, whether past-date bhavcopy can be fetched, and which MCX name is aluminium (not ALUMINI)
   3. The curated events from `data/events_seed.csv` (2016 onwards) are in the local database and the user can list them; importing the file again adds zero rows
   4. Stored data is only ever added to or filled in with real values: importing a file with blank or missing values leaves existing rows unchanged, and no write path deletes stored history
-**Plans**: TBD
+**Plans**: 11 plans
+**Wave 1**
+- [ ] 01-01: Walking skeleton: locked uv environment, SQLite connect + migration 001, events import/list CLI
+- [ ] 01-02: Draft sourced events: budget, duty, trade remedy, quality orders (for Ankesh's review)
+- [ ] 01-03: Draft sourced events: RBI, MCX, other India (for Ankesh's review)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 01-04: run.bat/update.bat on the lockfile, smoke tests, fresh-install drill
+- [ ] 01-05: Never-lose-data guards (N5 checkpoint), migration tests, destructive-SQL scan
+- [ ] 01-06: Throttled source spike runner and live captures of every v1 source
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 01-07: Value-revision policy (N1 checkpoint), fill-only upsert, hardened events importer
+- [ ] 01-08: MCX quirks helpers and MCX fixtures/tests
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 01-10: Events review by Ankesh, events_seed.csv committed, re-import adds zero
+- [ ] 01-11: Yahoo and feed fixtures/tests
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 01-09: Source data notes (docs/sources/) for every v1 source
 
 ### Phase 2: Nightly Futures and News Collection
 **Goal**: MCX futures bhavcopy data and Indian news and official announcements, the history that cannot be backfilled, start building up every night through the single update pipeline, with no one running it
@@ -180,7 +200,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 
 | Decision | Decided at | Status |
 |----------|------------|--------|
-| Database engine | Phase 1 discuss | Open |
+| Database engine | Phase 1 discuss | Confirmed: SQLite (WAL), stdlib sqlite3, numbered migrations |
 | Watchlist storage | Phase 2 discuss | Open |
 | Frontend framework | Phase 4 discuss | Open |
 | Chart library | Phase 4 discuss | Open |

@@ -76,7 +76,7 @@ Every Indian-market series that matters for MCX aluminium (MCX spot and futures,
 | Architecture decisions need Ankesh's explicit confirmation | User asked to confirm every architecture decision | — Pending |
 | Data flow: one loader per source, one update pipeline, broken sources skipped and logged | Confirmed by user | ✓ Confirmed |
 | Frontend: a proper frontend instead of Streamlit | User rejected Streamlit; framework and hosting to be discussed | ⚠️ Open |
-| Database engine (PLAN.md proposes local SQLite) | Not yet confirmed; tied to the frontend decision | ⚠️ Open |
+| Database engine: SQLite (WAL) via stdlib sqlite3, numbered add-only migrations | Confirmed at Phase 1 discuss; works with any frontend, which stays a Phase 4 decision | ✓ Confirmed |
 | Watchlist storage (TOML seed + database changes vs TOML only) | Question skipped; tied to the stack decision | ⚠️ Open |
 | Model design (LR + gradient boosting, train ≤2025 / test 2026, 3 baselines) | User wants to explore this | ⚠️ Open |
 | Build from the skeleton, not from earlier code | The phase 1–3 code PLAN.md calls "written" isn't in this repo | — Pending |
