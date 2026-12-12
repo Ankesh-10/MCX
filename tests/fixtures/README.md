@@ -1,0 +1,134 @@
+Fixtures are trimmed copies of real responses; values are never edited.
+
+Rule: each fixture is the latest "ok" live capture of one source, reduced by dropping whole rows or items only. No field value, key name, symbol padding or date string is changed. Provenance comes from `data/raw/spike/manifest.json` (plan 01-06). Raw captures stay on this PC, outside git. Every fixture is at most 50 KB.
+
+Research tool for personal use, not investment advice.
+
+## MCX spot
+
+### tests/fixtures/mcx_spot/archive_trimmed.json
+
+- fixture sha256: `cf09b1977e3c3b25e13df91d67e5ba2bab3737ac7bbeb5099f94a53d734308e6`
+- source raw_file: `mcx_spot/mcx-spot-archive_20261212T114713_ada5f7.json` (manifest source `mcx-spot-archive`)
+- source sha256: `bb8312e30d097f3d6a986efc733f0362f7565685d483d83192ed967de1b9a0d9`
+- fetched_at_utc: `2026-12-12T11:47:13Z`
+- kept: the original envelope (`IsSuccess`, `Message`, `Data`, `Metadata`) with `Data` cut from 4,496 rows to 31: the 5 earliest rows of 2016, every row from 2019-02-26 to 2019-03-04 (the 2019-03-04 date has no rows in the capture), every row from 2021-02-24 to 2021-03-03, one weekend-dated row (08 Nov 2026, a Sunday), and the latest 5 rows (07 to 11 Dec 2026). Original order (newest first) is kept.
+
+### tests/fixtures/mcx_spot/recent.json
+
+- fixture sha256: `a3b3566ff23924e9886e2f39756bdd572550414292153af5f6208bc9984dbc27`
+- source raw_file: `mcx_spot/mcx-spot-recent_20261212T114733_e9afb4.json` (manifest source `mcx-spot-recent`)
+- source sha256: `15ab42182351b1d6c6932e4738204e0551b0e30c8912fcc6d59dc1811e003913`
+- fetched_at_utc: `2026-12-12T11:47:33Z`
+- kept: the full response (30 rows, all commodities and locations, under 50 KB once pretty-printed). Nothing dropped.
+
+## MCX bhavcopy
+
+### tests/fixtures/mcx_bhavcopy/today_aluminium.json
+
+- fixture sha256: `19be1b4e8fdf59557a64c85da59bf0d5fcb203c6ecb08756d0d0b853075086e4`
+- source raw_file: `mcx_bhavcopy/mcx-bhavcopy_20261212T114753_42f953.html` (manifest source `mcx-bhavcopy`; the page the data was read from)
+- source sha256 (of that html, from the manifest): `6b544c2b34512fb90b552bba017fa742b96f33ae0ded1a87ca97617c63530aa3`
+- extracted JSON actually trimmed: `mcx_bhavcopy/mcx-bhavcopy_20261212T114753_42f953.json` (the manifest `json_file`, 17,815 rows), sha256 `0bcf41b5792004326d28a09ca7d869fe608658c66cfd87169be35e9a67b78482`
+- fetched_at_utc: `2026-12-12T11:47:53Z`
+- kept: all 12 rows whose stripped Symbol is ALUMINIUM or ALUMINI (6 contracts each), plus the first 3 FUTCOM rows of one other symbol (CARDAMOM) to test filtering. Symbols keep their right-padding.
+
+## Yahoo
+
+Source: `yfinance.download` captures from plan 01-06 (one `ok` capture per ticker). Each fixture keeps the CSV header exactly as captured and whole data lines only.
+
+### tests/fixtures/yahoo/INR_X.csv
+
+- fixture sha256: `dbe5e09fa371e840455b97c694fc9d140d5e4ee188ea0109c2756efe7902b7dc`
+- source raw_file: `yahoo/INR-X_20261212T114648_f284f3.csv` (manifest source `yahoo`, ticker `INR=X`)
+- source sha256: `ccd8397fa67290606363a7aceefb9e34ee5b61edf321e71a0bc4f9890461c0fd`
+- fetched_at_utc: `2026-12-12T11:46:44Z`
+- kept: the header line as captured and 30 of 5974 data lines, whole lines in original order: the last 30 data lines (ending 2026-12-12); 0 line(s) with an empty or NaN Close in the capture (none, so none kept for that rule). Line endings and number text are untouched.
+
+### tests/fixtures/yahoo/HINDALCO_NS.csv
+
+- fixture sha256: `f1501e18130d647e3f24848ac761feb4f0b345e9c7e2caf28791136513ef5ccb`
+- source raw_file: `yahoo/HINDALCO-NS_20261212T114649_1de610.csv` (manifest source `yahoo`, ticker `HINDALCO.NS`)
+- source sha256: `47b193ab172f18e40f569e4f050e25541a246e91af657cee853e11e65d0300a7`
+- fetched_at_utc: `2026-12-12T11:46:48Z`
+- kept: the header line as captured and 30 of 7766 data lines, whole lines in original order: the last 30 data lines (ending 2026-12-11); 0 line(s) with an empty or NaN Close in the capture (none, so none kept for that rule). Line endings and number text are untouched.
+
+### tests/fixtures/yahoo/NATIONALUM_NS.csv
+
+- fixture sha256: `8820fb212a54a636d81ffe915764aaaaa9eac3ce2268e04b46dc8364bf9c47d8`
+- source raw_file: `yahoo/NATIONALUM-NS_20261212T114651_6e5104.csv` (manifest source `yahoo`, ticker `NATIONALUM.NS`)
+- source sha256: `5f9e70e1fa6edb0e2b55b51a8b4975e3d0308201382e401dceb635c5728b4c48`
+- fetched_at_utc: `2026-12-12T11:46:50Z`
+- kept: the header line as captured and 30 of 6896 data lines, whole lines in original order: the last 30 data lines (ending 2026-12-11); 0 line(s) with an empty or NaN Close in the capture (none, so none kept for that rule). Line endings and number text are untouched.
+
+### tests/fixtures/yahoo/VEDL_NS.csv
+
+- fixture sha256: `dc1af2bf94ea4d41412e1c2959e96462d44e002d96d72a5cdc8e6304c9a2ae44`
+- source raw_file: `yahoo/VEDL-NS_20261212T114653_72aabe.csv` (manifest source `yahoo`, ticker `VEDL.NS`)
+- source sha256: `1eb25162759f0dcd2041ed15533932b48208a30ded0404575310ef02a3dd9e47`
+- fetched_at_utc: `2026-12-12T11:46:52Z`
+- kept: the header line as captured and 36 of 7766 data lines, whole lines in original order: the last 30 data lines (ending 2026-12-11); 0 line(s) with an empty or NaN Close in the capture (none, so none kept for that rule); every line dated 2026-04-27 to 2026-05-05 (6 lines). Line endings and number text are untouched.
+
+### tests/fixtures/yahoo/CNXMETAL.csv
+
+- fixture sha256: `8027fe89e225386d4298a63f713c8ded75dd6ba2b93404e280afe038358db72e`
+- source raw_file: `yahoo/-CNXMETAL_20261212T114655_205977.csv` (manifest source `yahoo`, ticker `^CNXMETAL`)
+- source sha256: `d3ccb468b34bd0e1fc238414edb465802b16fe0e65f0652e8eb7fc3b4f6c18a3`
+- fetched_at_utc: `2026-12-12T11:46:54Z`
+- kept: the header line as captured and 30 of 3780 data lines, whole lines in original order: the last 30 data lines (ending 2026-12-11); 0 line(s) with an empty or NaN Close in the capture (none, so none kept for that rule). Line endings and number text are untouched.
+
+### tests/fixtures/yahoo/NSEI.csv
+
+- fixture sha256: `c0e34fdc040bb76d0d5c00d33b30a91adeabbd0ef86ce6abc5a0ffbc52f310b4`
+- source raw_file: `yahoo/-NSEI_20261212T114657_f4d02b.csv` (manifest source `yahoo`, ticker `^NSEI`)
+- source sha256: `63b6dbc96ce355760b94ba8428658b14ca2162e2329aaf39f2c64a0e8a9aa764`
+- fetched_at_utc: `2026-12-12T11:46:56Z`
+- kept: the header line as captured and 30 of 4719 data lines, whole lines in original order: the last 30 data lines (ending 2026-12-11); 0 line(s) with an empty or NaN Close in the capture (none, so none kept for that rule). Line endings and number text are untouched.
+
+## Feeds (Google News, RBI, SEBI, PIB)
+
+Source: raw feed bytes from plan 01-06. Each fixture is cut at the byte level after a whole item, so the channel header and the closing tags are the capture's own.
+
+### tests/fixtures/rss/rbi_press.xml
+
+- fixture sha256: `45affa7344727bf21fffb39c63003ed2e218cc5000e5e48ec25de080dd63396b`
+- source raw_file: `rss/rss_20261212T114548_b506ae.xml` (manifest source `rss`, RBI press releases; url `https://rbi.org.in/pressreleases_rss.xml`)
+- source sha256: `7a44bd80e2502311f75bbe197b8e8db6b251e6e5d4b93b03699728706dcfa8ae`
+- fetched_at_utc: `2026-12-12T11:45:48Z`
+- kept: the capture's bytes from the start through the closing tag of item 3 of 10 (the first 3 items), then the capture's own closing channel and rss tags. Cut at the byte level, nothing re-serialised.
+
+### tests/fixtures/rss/rbi_notifications.xml
+
+- fixture sha256: `5269af9b83637484b407e13d291701742f3bafebdbcf610529324ecb370f3d6b`
+- source raw_file: `rss/rss_20261212T114551_156d13.xml` (manifest source `rss`, RBI notifications; url `https://rbi.org.in/notifications_rss.xml`)
+- source sha256: `66b977bd044b70c53b3d37d9a3cc7b338d07603667a82c448ddc2941be98c0fc`
+- fetched_at_utc: `2026-12-12T11:45:51Z`
+- kept: the capture's bytes from the start through the closing tag of item 2 of 10 (the first 2 items), then the capture's own closing channel and rss tags. Cut at the byte level, nothing re-serialised.
+
+### tests/fixtures/rss/sebi.xml
+
+- fixture sha256: `8d1880463a6da907d5ccaba70b7f9d2a656cfee366999ba540cf95645806188b`
+- source raw_file: `rss/rss_20261212T114554_1e726b.xml` (manifest source `rss`, SEBI; url `https://www.sebi.gov.in/sebirss.xml`)
+- source sha256: `83c0bf0907e51e178d95558da4120393c6621423984a2656f87876e0c009b0a2`
+- fetched_at_utc: `2026-12-12T11:45:54Z`
+- kept: the capture's bytes from the start through the closing tag of item 3 of 30 (the first 3 items), then the capture's own closing channel and rss tags. Cut at the byte level, nothing re-serialised.
+
+### tests/fixtures/rss/pib.xml
+
+- fixture sha256: `fd9ef7124a61eda7a107ea259e7349c4a656d8265f3643badd478573f033ead1`
+- source raw_file: `rss/rss_20261212T114557_dfb1b3.xml` (manifest source `rss`, PIB press releases (reg=3); url `https://www.pib.gov.in/RssMain.aspx?ModId=6&Lang=1&Regid=3&reg=3`)
+- source sha256: `9d8ac67ca254b29d0ef6c4999984f4455965b7c1b6c81671b4556ca60b2015e7`
+- fetched_at_utc: `2026-12-12T11:45:57Z`
+- kept: the capture's bytes from the start through the closing tag of item 3 of 20 (the first 3 items), then the capture's own closing channel and rss tags. Cut at the byte level, nothing re-serialised.
+
+### tests/fixtures/rss/gnews.xml
+
+- fixture sha256: `5788a33989ebf5007e143454f6889c18183e166afbf2ccabea2066ae3a362d0f`
+- source raw_file: `gnews/gnews_20261212T114617_3c7bc9.xml` (manifest source `gnews`, Google News query: the first saved query (MCX aluminium); url `https://news.google.com/rss/search?q=MCX+aluminium&hl=en-IN&gl=IN&ceid=IN:en`)
+- source sha256: `d2348e10184827be212578e9448775ae50c37b5a9faa1423982daf94d7b7d7ed`
+- fetched_at_utc: `2026-12-12T11:46:18Z`
+- kept: the capture's bytes from the start through the closing tag of item 3 of 82 (the first 3 items), then the capture's own closing channel and rss tags. Cut at the byte level, nothing re-serialised.
+
+## Not created
+
+- `tests/fixtures/mcx_bhavcopy/past_date.json`: not created. The past-date bhavcopy probe (manifest source `mcx-bhavcopy-past`, fetched 2026-12-12T11:49:08Z, raw file `mcx_bhavcopy/mcx-bhavcopy-past_20261212T114908_770314.json`, sha256 `84d8a6ce9fdd17438ee2cf7e45b74eb04e2b669e264eee4960df4185df3283b0`) returned MCX's own HTML 404 page, not data, most likely because the root-relative URL was wrong. There are no rows to trim, so no fixture exists. The question is untested, not answered.
