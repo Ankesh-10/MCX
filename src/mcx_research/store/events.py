@@ -7,10 +7,27 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from mcx_research.paths import EVENTS_SEED
+from mcx_research.store.upsert import clean_value, is_blank
 
 EVENTS_HEADER = ("date", "category", "title", "source_url", "notes")
+
+# India-only v1: no "global" category (plan 01-07). Compared after strip().lower().
+EVENT_CATEGORIES = (
+    "budget",
+    "duty",
+    "trade_remedy",
+    "quality_order",
+    "rbi",
+    "mcx",
+    "other_india",
+)
+EARLIEST_EVENT_DATE = date(2016, 1, 1)
+MAX_TITLE = 300
+MAX_NOTES = 2000
+MAX_URL = 2000
 
 
 @dataclass(frozen=True)
@@ -94,38 +111,114 @@ def read_events_csv(
     return rows, rejected
 
 
-def _blank_to_none(value: str) -> str | None:
-    return value if value else None
+def validate_row(row: EventRow, today_ist: date) -> str | None:
+    """Return None if the row is acceptable, else the reason it is rejected."""
+    prefix = f"line {row.line_no}: "
+    try:
+        when = date.fromisoformat(row.date)
+    except ValueError:
+        return f"{prefix}bad date '{row.date}' (need YYYY-MM-DD)"
+    if when < EARLIEST_EVENT_DATE or when > today_ist:
+        return (
+            f"{prefix}date {row.date} outside "
+            f"{EARLIEST_EVENT_DATE.isoformat()} to {today_ist.isoformat()}"
+        )
+    category = row.category.strip().lower()
+    if category and category not in EVENT_CATEGORIES:
+        return f"{prefix}unknown category '{row.category}' (allowed: {', '.join(EVENT_CATEGORIES)})"
+    title = row.title.strip()
+    if not title:
+        return f"{prefix}empty title"
+    if len(title) > MAX_TITLE:
+        return f"{prefix}title longer than {MAX_TITLE} characters"
+    if len(row.notes.strip()) > MAX_NOTES:
+        return f"{prefix}notes longer than {MAX_NOTES} characters"
+    url = row.source_url.strip()
+    if url:
+        if not url.startswith(("http://", "https://")):
+            return f"{prefix}source_url must start with http:// or https://"
+        if len(url) > MAX_URL:
+            return f"{prefix}source_url longer than {MAX_URL} characters"
+    return None
 
 
 def import_events(
-    conn: sqlite3.Connection, path: Path = EVENTS_SEED, origin: str = "seed"
+    conn: sqlite3.Connection,
+    path: Path = EVENTS_SEED,
+    origin: str = "seed",
+    *,
+    today_ist: date | None = None,
 ) -> ImportReport:
+    """Import the events CSV all-or-nothing, merging by policy D.
+
+    Policy D (Ankesh, N1, 2026-12-12: "Events: first"): the first non-blank value
+    wins, a differing non-blank value is reported as a conflict and not applied,
+    and a stored blank is filled.
+    """
+    if today_ist is None:
+        today_ist = datetime.now(ZoneInfo("Asia/Kolkata")).date()
     rows, rejected = read_events_csv(path)
-    report = ImportReport(read=len(rows) + len(rejected), rejected=rejected)
+    report = ImportReport(read=len(rows) + len(rejected), rejected=list(rejected))
+    for row in rows:
+        reason = validate_row(row, today_ist)
+        if reason:
+            report.rejected.append((row.line_no, reason))
+    if report.rejected:
+        report.rejected.sort()
+        return report
     recorded_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     conn.execute("BEGIN IMMEDIATE")
     try:
         for row in rows:
+            incoming = {
+                "category": clean_value(row.category.lower()),
+                "source_url": clean_value(row.source_url),
+                "notes": clean_value(row.notes),
+            }
+            key = event_key(row.date, row.title)
             cur = conn.execute(
                 "INSERT INTO events(event_key, date, category, title, source_url, "
                 "notes, origin, recorded_at) VALUES (?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(event_key) DO NOTHING",
                 (
-                    event_key(row.date, row.title),
+                    key,
                     row.date,
-                    _blank_to_none(row.category),
+                    incoming["category"],
                     row.title,
-                    _blank_to_none(row.source_url),
-                    _blank_to_none(row.notes),
+                    incoming["source_url"],
+                    incoming["notes"],
                     origin,
                     recorded_at,
                 ),
             )
-            report.inserted += cur.rowcount
-        report.unchanged = len(rows) - report.inserted
+            if cur.rowcount:
+                report.inserted += 1
+                continue
+            stored = conn.execute(
+                "SELECT category, source_url, notes FROM events WHERE event_key = ?",
+                (key,),
+            ).fetchone()
+            touched = False
+            for column in ("category", "source_url", "notes"):
+                new = incoming[column]
+                old = stored[column]
+                if new is None:
+                    continue
+                if is_blank(old):
+                    conn.execute(
+                        f"UPDATE events SET {column} = ? WHERE event_key = ?", (new, key)
+                    )
+                    report.filled += 1
+                    touched = True
+                elif old != new:
+                    report.conflicts.append(
+                        f"line {row.line_no}: {column} differs (stored kept)"
+                    )
+                    touched = True
+            if not touched:
+                report.unchanged += 1
         conn.execute("COMMIT")
-    except Exception:
+    except BaseException:
         conn.execute("ROLLBACK")
         raise
     return report

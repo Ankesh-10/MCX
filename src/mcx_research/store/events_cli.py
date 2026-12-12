@@ -36,9 +36,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"error: {exc}", file=sys.stderr)
                 return 1
             print(report.summary_line())
+            for conflict in report.conflicts:
+                print(f"conflict: {conflict}")
             for _line_no, reason in report.rejected:
                 print(f"rejected: {reason}")
-            return 0
+            return 1 if report.rejected else 0
         events = list_events(conn)
         print(FRAMING_LINE)
         if not events:
