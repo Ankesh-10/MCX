@@ -6,7 +6,7 @@
     {
       "number": "1",
       "name": "Source Spike and Local Store",
-      "status": "pending"
+      "status": "in_progress"
     },
     {
       "number": "2",
@@ -64,5 +64,5 @@
     "label": "Advance to the next step",
     "reason": "Phase 1 of 11 · 0% · executing"
   },
-  "updated_at": "2026-12-12T06:14:54.441Z"
+  "updated_at": "2026-12-12T11:40:28.166Z"
 }

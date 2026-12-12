@@ -1,0 +1,138 @@
+"""Curated events: read the CSV, import it idempotently, list it in order."""
+
+import csv
+import hashlib
+import sqlite3
+import unicodedata
+from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+from mcx_research.paths import EVENTS_SEED
+
+EVENTS_HEADER = ("date", "category", "title", "source_url", "notes")
+
+
+@dataclass(frozen=True)
+class EventRow:
+    line_no: int
+    date: str
+    category: str
+    title: str
+    source_url: str
+    notes: str
+
+
+@dataclass
+class ImportReport:
+    read: int = 0
+    inserted: int = 0
+    unchanged: int = 0
+    filled: int = 0
+    conflicts: list[str] = field(default_factory=list)
+    rejected: list[tuple[int, str]] = field(default_factory=list)
+
+    def summary_line(self) -> str:
+        return (
+            f"read {self.read}, inserted {self.inserted}, unchanged {self.unchanged}, "
+            f"filled {self.filled}, conflicts {len(self.conflicts)}, "
+            f"rejected {len(self.rejected)}"
+        )
+
+
+def normalise_title(title: str) -> str:
+    text = unicodedata.normalize("NFKC", title).casefold()
+    text = "".join(
+        " " if unicodedata.category(ch)[0] in ("P", "S") else ch for ch in text
+    )
+    return " ".join(text.split())
+
+
+def event_key(date_text: str, title: str) -> str:
+    # A dedup key, not a security use.
+    payload = f"{date_text}|{normalise_title(title)}".encode("utf-8")
+    return hashlib.sha1(payload, usedforsecurity=False).hexdigest()
+
+
+def read_events_csv(
+    path: Path = EVENTS_SEED,
+) -> tuple[list[EventRow], list[tuple[int, str]]]:
+    rows: list[EventRow] = []
+    rejected: list[tuple[int, str]] = []
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        if tuple(reader.fieldnames or ()) != EVENTS_HEADER:
+            raise ValueError(
+                f"missing or unexpected header: {reader.fieldnames!r} "
+                f"(need {','.join(EVENTS_HEADER)})"
+            )
+        for line_no, raw in enumerate(reader, start=2):
+            values = {k: (v or "").strip() for k, v in raw.items() if k is not None}
+            date_text = values["date"]
+            try:
+                if len(date_text) != 10:
+                    raise ValueError
+                date.fromisoformat(date_text)
+            except ValueError:
+                rejected.append(
+                    (line_no, f"line {line_no}: bad date '{date_text}' (need YYYY-MM-DD)")
+                )
+                continue
+            if not values["title"]:
+                rejected.append((line_no, f"line {line_no}: empty title"))
+                continue
+            rows.append(
+                EventRow(
+                    line_no,
+                    date_text,
+                    values["category"],
+                    values["title"],
+                    values["source_url"],
+                    values["notes"],
+                )
+            )
+    return rows, rejected
+
+
+def _blank_to_none(value: str) -> str | None:
+    return value if value else None
+
+
+def import_events(
+    conn: sqlite3.Connection, path: Path = EVENTS_SEED, origin: str = "seed"
+) -> ImportReport:
+    rows, rejected = read_events_csv(path)
+    report = ImportReport(read=len(rows) + len(rejected), rejected=rejected)
+    recorded_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for row in rows:
+            cur = conn.execute(
+                "INSERT INTO events(event_key, date, category, title, source_url, "
+                "notes, origin, recorded_at) VALUES (?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(event_key) DO NOTHING",
+                (
+                    event_key(row.date, row.title),
+                    row.date,
+                    _blank_to_none(row.category),
+                    row.title,
+                    _blank_to_none(row.source_url),
+                    _blank_to_none(row.notes),
+                    origin,
+                    recorded_at,
+                ),
+            )
+            report.inserted += cur.rowcount
+        report.unchanged = len(rows) - report.inserted
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    return report
+
+
+def list_events(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT event_id, date, category, title, source_url, notes "
+        "FROM events ORDER BY date ASC, event_id ASC"
+    ).fetchall()
