@@ -1,18 +1,18 @@
 ---
 gsd_state_version: "1.0"
-current_phase: 01
-current_phase_name: Source Spike and Local Store
+current_phase: 2
+current_phase_name: Nightly Futures and News Collection
 status: executing
-stopped_at: Completed 01-01-PLAN.md
-last_updated: "2026-12-12T11:40:29.214Z"
-last_activity: 2026-12-12
-last_activity_desc: Phase 01 execution started
-state_head: 0a27798e7db56dc6c2af6ee01cdb32ece65af005
+stopped_at: Phase 2 planned (14 plans, 10 waves)
+last_updated: "2026-12-12T22:07:20.480Z"
+last_activity: 2026-12-13
+last_activity_desc: Phase 02 planned; plan check passed
+state_head: 6b1212664ab4fe104fb237a241adf2b1579a3b81
 progress:
   total_phases: 11
   completed_phases: 0
-  total_plans: 11
-  completed_plans: 3
+  total_plans: 25
+  completed_plans: 11
   percent: 0
 ---
 
@@ -27,12 +27,13 @@ See: .planning/PROJECT.md (updated 2026-12-12)
 
 ## Current Position
 
-Phase: 01 (Source Spike and Local Store) — HUMAN VERIFICATION
-Plan: 11 of 11 (all summarized)
-Status: Awaiting human verification (01-UAT.md, 3 items)
-Last activity: 2026-12-12 — Phase 01 plans executed; verifier: human_needed (4/4 criteria verified)
+Phase: 2 (Nightly Futures and News Collection) — READY TO EXECUTE
+Plan: 0 of 14 (Phase 2 planned; first plan 02-01 is the D-01/D-08 past-date retry, a live checkpoint with Ankesh)
+Status: Ready to execute Phase 2; Phase 1 still awaits Ankesh's UAT items 1 and 3 (01-UAT.md), then /gsd-verify-work 01
+Last activity: 2026-12-13 — Phase 02 plans written and checked (3 checker iterations, passed); Ankesh decided D-08 recent retry date, D-09 runs at 08:00/14:00/20:30 IST + logon, D-10 delete guards on new tables
+Execution note: executors run in no-commit mode (Phase 1 protected-branch guard); the orchestrator makes grouped commits on main and never pushes
 
-Progress: [██████████] 100% plans (phase pending UAT)
+Progress: Phase 1 [██████████] 11/11 plans (pending UAT) · Phase 2 [░░░░░░░░░░] 0/14 plans
 
 ## Performance Metrics
 
@@ -71,6 +72,7 @@ Recent decisions affecting current work:
 - [Roadmap]: MVP mode (vertical slices). Each open architecture decision is taken at the discuss step of the phase that needs it
 - [Roadmap]: Bhavcopy and news collection are scheduled nightly in Phase 2, before the history backfill (Phase 3), because their history cannot be recovered later
 - [Phase 01]: N2: uv required (uv.lock, .python-version 3.14, no pip fallback); packages approved incl. mcx-data==1.2.0
+- [Phase 02 discuss]: Watchlist = TOML seed + database as runtime truth; one past-date bhavcopy retry approved as the first Phase 2 execution task (on/after 2026-12-13 IST); store all FUTCOM rows; keep gzipped raw bhavcopy; 30-day catch-up only if the retry works; fix WR-01/02/03/06/09/10 and IN-05 first (02-CONTEXT.md)
 
 ### Pending Todos
 
@@ -78,7 +80,7 @@ None yet.
 
 ### Blockers/Concerns
 
-- Open decisions, each needing Ankesh's explicit confirmation before its phase is planned: database engine (Phase 1), watchlist storage (Phase 2), frontend framework and chart library (Phase 4), model design including the noise-band method (Phase 10)
+- Open decisions, each needing Ankesh's explicit confirmation before its phase is planned: frontend framework and chart library (Phase 4), model design including the noise-band method (Phase 10)
 - PROJECT.md ties the database engine to the frontend decision, but the store is built in Phase 1, before any page. Phase 1 discuss must settle the engine on its own, or bring the frontend discussion forward
 - Every night before Phase 2 ships is a lost day of bhavcopy futures/OI and news history
 - PLAN.md's ±6-point noise band holds only for 1-day labels; for 5-day labels it is about ±14 points (research). Settle the method in Phase 10
@@ -95,6 +97,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-12T11:40:29.181Z
-Stopped at: Completed 01-01-PLAN.md
-Resume file: None
+Last session: 2026-12-12T14:38:15.677Z
+Stopped at: Phase 2 context gathered
+Resume file: .planning/phases/02-nightly-futures-and-news-collection/02-CONTEXT.md

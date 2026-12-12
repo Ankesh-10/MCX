@@ -65,14 +65,47 @@ Decimal phases appear between their surrounding integers in numeric order.
 **Goal**: MCX futures bhavcopy data and Indian news and official announcements, the history that cannot be backfilled, start building up every night through the single update pipeline, with no one running it
 **Mode:** mvp
 **Depends on**: Phase 1
-**Open decisions**: Watchlist storage (TOML seed + database as runtime truth, or TOML only). Confirm at discuss-phase before planning. From this phase on, the pipeline reads which instruments, searches and feeds are switched on.
+**Decided at discuss (2026-12-12)**: Watchlist storage is TOML seed + database as runtime truth (02-CONTEXT D-06). From this phase on, the pipeline reads which instruments, searches and feeds are switched on.
 **Requirements**: DATA-03, DATA-05, DATA-06, UPD-02, UPD-03, UPD-05
 **Success Criteria** (what must be TRUE):
   1. Running `update.bat` adds to the local database that day's MCX aluminium bhavcopy (raw rows for every aluminium contract, plus near-month close and open interest), new Google News headlines for the Indian searches (aluminium, Indian metal policy, RBI), and new RBI, PIB and SEBI announcements
   2. With `update.bat` registered in Windows Task Scheduler, the update runs every night without the app open and catches up after a missed start; the new rows are in the database the next morning
   3. When one source errors, returns nothing, or returns an HTML error response instead of data, the other sources still update and the failure and its reason are recorded in the fetch log
   4. Running the update twice in a row, or two runs overlapping, creates no duplicate headlines or contract rows and corrupts nothing; a story found by two searches is stored once, with both its published time and its first-fetched time
-**Plans**: TBD
+**Plans**: 14 plans
+**Wave 1**
+- [ ] 02-01: D-01/D-08 past-date bhavcopy retry (one request, Ankesh present), outcome recorded, UAT item 2 closed
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 02-02: Rate guard hardening: cross-process lock, clock clamp, required cooldown, one shared state file with legacy carry-over (WR-01/02/03, IN-01)
+- [ ] 02-03: Duplicate keys in one upsert batch refused (WR-09); shared offline test fixtures, live-database redirect and guard
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 02-04: Shared fetcher: redirect allowlist per hop, MCX soft blocks (WR-06, WR-10)
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 02-05: Update entry point: run lock, exit codes, per-run log lines (IN-05); review ledger closeout (D-07)
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 02-06: Tracer: pipeline skeleton end to end on RBI press releases (D-06 seed copy, D-10 guards), slice guards
+- [ ] 02-08: Task Scheduler registration script for 08:00, 14:00, 20:30 IST and log-on (D-09), README
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [ ] 02-07: All four official feeds (RBI, SEBI, PIB unfiltered), D-06 insert-only seed sync, overlap warning
+- [ ] 02-09: Bhavcopy page parser and validation gate, futures tables, near-month view, ledger, gzipped raw archive (D-04, D-05)
+
+**Wave 7** *(blocked on Wave 6 completion)*
+- [ ] 02-10: Nightly bhavcopy step: skip once stored, raw first, blocks, possible-gap log (D-02)
+
+**Wave 8** *(blocked on Wave 7 completion)*
+- [ ] 02-11: Google News headline archive: five Indian searches, one row per story with search hits
+- [ ] 02-12: 30-day bhavcopy catch-up, built only if the 02-01 retry worked (D-02, D-03)
+
+**Wave 9** *(blocked on Wave 8 completion)*
+- [ ] 02-13: Network wait, isolation and no-duplicate proofs across every source (offline)
+
+**Wave 10** *(blocked on Wave 9 completion)*
+- [ ] 02-14: Ankesh's go-ahead, then the first real collection (two update.bat runs); Ankesh registers the task (end-of-phase check)
 
 ### Phase 3: Ten-Year History on One Calendar
 **Goal**: About 10 years of MCX aluminium spot and the Indian market series are in the local database and updated every night, and any of them can be lined up on one MCX trading-day calendar, with returns calculated the same way everywhere
@@ -201,7 +234,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 | Decision | Decided at | Status |
 |----------|------------|--------|
 | Database engine | Phase 1 discuss | Confirmed: SQLite (WAL), stdlib sqlite3, numbered migrations |
-| Watchlist storage | Phase 2 discuss | Open |
+| Watchlist storage | Phase 2 discuss | Decided 2026-12-12: TOML seed + database as runtime truth (02-CONTEXT D-06) |
 | Frontend framework | Phase 4 discuss | Open |
 | Chart library | Phase 4 discuss | Open |
 | Model design (algorithms, label/entry, horizons, noise-band method, events as inputs) | Phase 10 discuss | Open |
@@ -231,7 +264,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 →
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Source Spike and Local Store | 11/11 | In Progress | - |
-| 2. Nightly Futures and News Collection | 0/TBD | Not started | - |
+| 2. Nightly Futures and News Collection | 0/14 | Planned | - |
 | 3. Ten-Year History on One Calendar | 0/TBD | Not started | - |
 | 4. App Shell and Overview | 0/TBD | Not started | - |
 | 5. Tracking Page | 0/TBD | Not started | - |
