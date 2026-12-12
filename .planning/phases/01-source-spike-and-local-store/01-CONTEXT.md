@@ -97,3 +97,10 @@ These areas were offered and not chosen for discussion. The researcher and plann
 
 *Phase: 01-source-spike-and-local-store*
 *Context gathered: 2026-12-12*
+
+## Decisions recorded during execution
+
+- **N2 install tool (2026-12-12, source: Ankesh via coordinating chat, plan 01-01 Task 1):** "uv-required". Ankesh's words: "Require uv". uv only, with a committed `uv.lock` and `.python-version` = 3.14. No pip fallback, so no `requirements.lock.txt`.
+- **Package legitimacy (2026-12-12, source: Ankesh via coordinating chat, plan 01-01 Task 2):** "approved". Ankesh's words: "Approve all": pandas, numpy, scikit-learn, mcx-data==1.2.0 (pinned), yfinance, requests, feedparser, and pytest (dev).
+- **N5 event protection (2026-12-12, source: Ankesh via coordinating chat, plan 01-05 Task 1):** "guard-triggers, add 002". Ankesh's words: "Yes, block deletes". The database itself refuses deleting an event, blanking a stored event value, or rewriting an event's date or title, through SQLite guard triggers shipped as migration 002_events_guards.sql in Phase 1 (adding migration 002 confirmed).
+- **N1 value revisions (2026-12-12, source: Ankesh via coordinating chat, plan 01-07 Task 1):** "rec, add migration". Ankesh's words: "Events: first; prices: newest + history". Events keep policy D (first non-blank value wins, a differing value is reported as a conflict). Prices and other series take the newest real value and every replaced value is kept in an append-only value_revisions trail, shipped as migration 003_value_revisions.sql in Phase 1 (adding the migration confirmed).
