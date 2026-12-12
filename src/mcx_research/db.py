@@ -7,6 +7,7 @@ PRAGMA user_version.
 
 import re
 import sqlite3
+import time
 from collections.abc import Sequence
 from importlib import resources
 from pathlib import Path
@@ -98,14 +99,37 @@ def migrate(
     return schema_version(conn)
 
 
+def _enable_wal(conn: sqlite3.Connection, wait_seconds: float = 5.0) -> None:
+    """Switch to WAL, retrying while another process is switching the same file.
+
+    SQLite does not run the busy handler for the very first journal-mode
+    change on a new file, so two connects racing on it can see "database is
+    locked" even with a busy timeout. The retry is bounded; after that the
+    error is raised unchanged.
+    """
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 def connect(path: Path = DB_PATH) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, isolation_level=None, timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.execute("PRAGMA foreign_keys=ON")
-    # So REPLACE-style writes fire delete guards (research Pattern 3).
-    conn.execute("PRAGMA recursive_triggers=ON")
-    migrate(conn)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        _enable_wal(conn)
+        conn.execute("PRAGMA foreign_keys=ON")
+        # So REPLACE-style writes fire delete guards (research Pattern 3).
+        conn.execute("PRAGMA recursive_triggers=ON")
+        migrate(conn)
+    except Exception:
+        conn.close()
+        raise
     return conn
