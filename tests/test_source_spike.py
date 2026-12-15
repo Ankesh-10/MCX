@@ -28,10 +28,12 @@ def ss():
 
 
 class Resp:
-    def __init__(self, status=200, body=b"", ctype="application/json", url=None):
+    def __init__(self, status=200, body=b"", ctype="application/json", url=None, location=None):
         self.status_code = status
         self.content = body if isinstance(body, bytes) else body.encode("utf-8")
         self.headers = {"content-type": ctype}
+        if location is not None:
+            self.headers["location"] = location
         self.url = url
 
 
@@ -269,3 +271,132 @@ def test_two_out_dirs_share_the_cap(ss, tmp_path):
 
     with pytest.raises(GuardRefused, match="blocked"):
         run_b["mcx"].acquire()
+
+
+# ---- WR-06 (MCX soft blocks) and WR-10 (redirect allowlist) through the shared fetcher
+
+
+def _mcx_run(ss, tmp_path, clock, item, cmd="mcx-spot"):
+    sess = FakeSession([item])
+    code = ss.main(
+        ["--out-dir", str(tmp_path), cmd], mcx_session_factory=lambda: sess,
+        guards=make_guards(ss, tmp_path, clock), clock=clock,
+    )
+    return code, sess
+
+
+def test_mcx_429_leaves_guard_in_cooldown(ss, tmp_path):
+    clock = Clock()
+    code, sess = _mcx_run(ss, tmp_path, clock, Resp(429, b"slow down", "text/html"))
+    assert code == 1  # a failure, not a hard block
+    assert len(sess.calls) == 1
+    guard = make_guards(ss, tmp_path, clock)["mcx"]
+    assert guard.next_allowed_at() == pytest.approx(clock.now + 120, abs=1)
+
+    never = FakeSession([])
+    built = []
+    code2 = ss.main(
+        ["--out-dir", str(tmp_path), "mcx-spot"], mcx_session_factory=lambda: built.append(1) or never,
+        guards=make_guards(ss, tmp_path, clock), clock=clock,
+    )
+    assert code2 == 3 and built == [] and never.calls == []  # refused, no GET
+
+
+def test_mcx_5xx_is_soft_block(ss, tmp_path):
+    clock = Clock()
+    _mcx_run(ss, tmp_path, clock, Resp(503, b"down", "text/html"))
+    assert make_guards(ss, tmp_path, clock)["mcx"].next_allowed_at() == pytest.approx(clock.now + 120, abs=1)
+
+
+def test_mcx_timeout_is_soft_block(ss, tmp_path):
+    clock = Clock()
+    code, sess = _mcx_run(ss, tmp_path, clock, TimeoutError("timed out"))
+    assert code == 1 and len(sess.calls) == 1
+    assert make_guards(ss, tmp_path, clock)["mcx"].next_allowed_at() == pytest.approx(clock.now + 120, abs=1)
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest[-1]["outcome"] == "timeout" and manifest[-1]["cooldown"] == "soft"
+
+
+def test_mcx_403_still_hard_block(ss, tmp_path):
+    clock = Clock()
+    code, _ = _mcx_run(ss, tmp_path, clock, Resp(403, b"denied", "text/html"))
+    assert code == 2
+    assert make_guards(ss, tmp_path, clock)["mcx"].next_allowed_at() == pytest.approx(clock.now + 600, abs=1)
+
+
+def test_soft_block_never_shortens_a_hard_one(ss, tmp_path):
+    clock = Clock()
+    guard = make_guards(ss, tmp_path, clock)["mcx"]
+    guard.record_block("HTTP 403")
+    until = guard.next_allowed_at()
+    guard.record_block("HTTP 429", cooldown_s=120)
+    assert guard.next_allowed_at() == until
+
+
+def test_mcx_redirect_is_not_followed(ss, tmp_path):
+    clock = Clock()
+    code, sess = _mcx_run(ss, tmp_path, clock, Resp(302, b"", "text/html", location="https://www.mcxindia.com/x"))
+    assert len(sess.calls) == 1
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest[-1]["outcome"] == "too_many_redirects" and manifest[-1]["cooldown"] == "soft"
+    assert manifest[-1]["raw_file"] is None
+
+
+def test_rss_redirect_off_allowlist_not_parsed(ss, tmp_path):
+    clock = Clock()
+    url = "https://www.rbi.org.in/pressreleases_rss.xml"
+    sess = FakeSession([Resp(302, b"<html>moved</html>", "text/html", location="https://evil.example/x")])
+    code = ss.main(
+        ["--out-dir", str(tmp_path), "rss", "--url", url], http_session=sess,
+        guards=make_guards(ss, tmp_path, clock), clock=clock,
+    )
+    assert code == 2
+    assert [c[0] for c in sess.calls] == [url]  # the evil host was never requested
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest[-1]["outcome"] == "disallowed_redirect"
+    assert manifest[-1]["raw_file"] is None and manifest[-1]["rows"] is None
+    assert "entries=" not in manifest[-1]["note"]
+    assert list((tmp_path / "rss").iterdir()) == []  # no raw file written
+
+
+def test_rss_redirect_to_allowed_host_is_followed_and_rate_limited(ss, tmp_path):
+    clock = Clock()
+    feed = b'<?xml version="1.0"?><rss version="2.0"><channel><title>t</title><item><title>x</title></item></channel></rss>'
+    first = "https://rbi.org.in/pressreleases_rss.xml"
+    second = "https://www.rbi.org.in/pressreleases_rss.xml"
+    sess = FakeSession([Resp(301, b"", "text/html", location=second), Resp(200, feed, "application/xml")])
+    start = clock.now
+    code = ss.main(
+        ["--out-dir", str(tmp_path), "rss", "--url", first], http_session=sess,
+        guards=make_guards(ss, tmp_path, clock), clock=clock,
+    )
+    assert code == 0
+    assert [c[0] for c in sess.calls] == [first, second]
+    assert clock.now - start >= 3  # the second GET waited the rss guard's interval
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest[-1]["hops"] == 1 and manifest[-1]["rows"] == 1
+
+
+def test_gnews_redirect_to_other_host_refused(ss, tmp_path):
+    clock = Clock()
+    sess = FakeSession([Resp(302, b"", "text/html", location="https://evil.example/rss")])
+    code = ss.main(
+        ["--out-dir", str(tmp_path), "gnews", "--query", "q one", "q two"], http_session=sess,
+        guards=make_guards(ss, tmp_path, clock), clock=clock,
+    )
+    assert code == 2
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest[0]["outcome"] == "disallowed_redirect"
+    assert all("evil.example" not in c[0] for c in sess.calls)
+
+
+def test_get_never_auto_follows_redirects(ss, tmp_path):
+    seen = []
+
+    class Spy(FakeSession):
+        def get(self, url, params=None, headers=None, timeout=None, allow_redirects=True):
+            seen.append(allow_redirects)
+            return super().get(url, params=params, headers=headers, timeout=timeout, allow_redirects=allow_redirects)
+
+    ss.fetch_once(Spy([Resp(200, spot_json())]), "https://www.mcxindia.com/x", raw_path=tmp_path / "r.json")
+    assert seen == [False]

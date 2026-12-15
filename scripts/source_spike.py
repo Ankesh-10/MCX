@@ -5,14 +5,16 @@ Research tool for personal use, not investment advice.
 Throttled: MCX blocks bursts (RESEARCH Pitfall 1). Every MCX, Google News and official-feed
 request goes through a persistent RateGuard (state in data/rate_state.json, shared with every runner). MCX gets
 10 s between requests, at most 12 per IST calendar day (the library warm-up counts), one
-request per attempt (no retries), and a 600 s refusal after the first 403 / 404 / HTML-for-JSON.
+request per attempt (no retries), a 600 s refusal after the first 403 / 404 / HTML-for-JSON, and a
+120 s refusal after a 429, 5xx, timeout or connection error. Redirects are never followed
+automatically: each Location must pass the caller's https allowlist (WR-10).
 
 Every response is saved as raw bytes BEFORE any parsing; manifest.json is append-only.
 Importing this module opens no network connection (network libraries are imported inside
 the functions that use them).
 
 Run: python -X utf8 scripts/source_spike.py [--out-dir DIR] SUBCOMMAND [options]
-Exit codes: 0 ok, 1 status incomplete / a non-block failure, 2 blocked or disallowed URL, 3 refused.
+Exit codes: 0 ok, 1 status incomplete / a non-block failure, 2 blocked, disallowed URL or refused redirect, 3 refused.
 """
 
 from __future__ import annotations
@@ -33,13 +35,15 @@ from urllib.parse import quote_plus, urlparse
 from zoneinfo import ZoneInfo
 
 from mcx_research import FRAMING_LINE
+from mcx_research.loaders import http_fetch
+from mcx_research.loaders.guards import MCX_HARD_COOLDOWN_S, MCX_SOFT_COOLDOWN_S
 from mcx_research.loaders.guards import make_guards as _make_shared_guards
 from mcx_research.loaders.rate_guard import GuardRefused
 from mcx_research.paths import RATE_STATE, RAW_DIR
 
 IST = ZoneInfo("Asia/Kolkata")
 
-MCX_HOST = "www.mcxindia.com"
+MCX_HOST = http_fetch.MCX_HOST
 MCX_BASE = f"https://{MCX_HOST}"
 MCX_SPOT_PAGE = f"{MCX_BASE}/market-data/spot-market-price"
 MCX_JSON_HEADERS = {
@@ -54,7 +58,7 @@ MCX_BHAV_HEADERS = {
 BHAV_DIV_RE = re.compile(r'<div[^>]+id=["\']bhavcopy-data["\'][^>]*>(.*?)</div>', re.DOTALL)
 
 MAX_MCX_PER_DAY = 12
-MCX_COOLDOWN_S = 600
+MCX_COOLDOWN_S = MCX_HARD_COOLDOWN_S  # kept for the printed hard-block message
 
 YAHOO_DEFAULT = ["INR=X", "HINDALCO.NS", "NATIONALUM.NS", "VEDL.NS", "^CNXMETAL", "^NSEI"]
 GNEWS_DEFAULT = ["MCX aluminium", "aluminium price India", "India aluminium import duty"]
@@ -171,16 +175,17 @@ def fetch_once(
     source: str = "",
     subcommand: str = "",
     out_dir: Path | None = None,
-    allow_redirects: bool = True,
+    allowed=None,
+    max_hops: int = 0,
+    before_request=None,
 ) -> dict:
-    """Exactly one GET, no retry. Raw bytes are written to raw_path BEFORE any parsing.
+    """One request per hop through http_fetch.fetch, no retry. Raw bytes are written BEFORE any parsing.
 
     Returns the manifest fields. outcome is one of ok, empty, http_error, blocked, oversized,
-    parse_error, timeout. For www.mcxindia.com, 403, 404 and HTML where JSON was expected all
-    count as blocked.
+    parse_error, timeout, disallowed_redirect, too_many_redirects. For www.mcxindia.com, 403, 404
+    and HTML where JSON was expected count as blocked (cooldown "hard"); 429, 5xx, timeouts and
+    connection errors carry cooldown "soft". max_hops=0 (the default) follows no redirect.
     """
-    host = (urlparse(url).hostname or "").lower()
-    is_mcx = host == MCX_HOST
     entry = {
         "source": source,
         "subcommand": subcommand,
@@ -194,72 +199,48 @@ def fetch_once(
         "outcome": None,
         "rows": None,
         "note": "",
+        "cooldown": None,
+        "hops": 0,
     }
-    try:
-        resp = session.get(
-            url, params=params, headers=headers, timeout=timeout, allow_redirects=allow_redirects
-        )
-    except Exception as exc:  # one request only: classify, never retry
-        timed_out = isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
-        entry["outcome"] = "timeout" if timed_out else "http_error"
-        entry["note"] = f"{type(exc).__name__}: {exc}"[:300]
+    got = http_fetch.fetch(
+        session, url, params=params, headers=headers, expect=expect, timeout=timeout,
+        max_bytes=max_bytes, allowed=allowed, max_hops=max_hops, before_request=before_request,
+    )
+    entry["outcome"] = got.outcome
+    entry["note"] = got.note
+    entry["cooldown"] = got.cooldown
+    entry["hops"] = got.hops
+    if got.status is None:  # an exception: nothing was received, nothing to save
         return entry
+    entry["http_status"] = got.status
+    entry["content_type"] = got.content_type
+    entry["final_url"] = got.final_url
+    if got.outcome in ("disallowed_redirect", "too_many_redirects"):
+        return entry  # no body was read, so no raw file
 
-    status = int(resp.status_code)
-    body = resp.content if isinstance(resp.content, bytes) else bytes(resp.content or b"")
-    try:
-        ctype = str(resp.headers.get("content-type", "") or "")
-    except Exception:
-        ctype = ""
-    final_url = str(getattr(resp, "url", "") or url)
-    entry["http_status"] = status
-    entry["content_type"] = ctype
-    entry["final_url"] = final_url
-
-    oversized = len(body) > max_bytes
-    saved = body[:max_bytes] if oversized else body
+    body = got.body
     raw_path = Path(raw_path)
     raw_path.parent.mkdir(parents=True, exist_ok=True)
-    raw_path.write_bytes(saved)  # raw first, before any parsing
-    entry["bytes"] = len(body)
-    entry["sha256"] = hashlib.sha256(saved).hexdigest()
+    raw_path.write_bytes(body)  # raw first, before any parsing
+    entry["bytes"] = got.bytes_total
+    entry["sha256"] = hashlib.sha256(body).hexdigest()
     base = Path(out_dir) if out_dir is not None else raw_path.parent
     try:
         entry["raw_file"] = raw_path.relative_to(base).as_posix()
     except ValueError:
         entry["raw_file"] = raw_path.name
 
-    if oversized:
-        entry["outcome"] = "oversized"
-        entry["note"] = f"body {len(body)} bytes exceeds cap {max_bytes}; saved the first {max_bytes}"
-        return entry
-    if status == 403 or (status == 404 and is_mcx):
-        entry["outcome"] = "blocked" if is_mcx else "http_error"
-        entry["note"] = f"HTTP {status}"
-        return entry
-    if status != 200:
-        entry["outcome"] = "http_error"
-        entry["note"] = f"HTTP {status}"
-        return entry
-
-    head = body.lstrip(b"\xef\xbb\xbf \t\r\n")[:15].lower()
-    looks_html = "html" in ctype.lower() or head.startswith((b"<!doctype", b"<html"))
-    if expect == "json":
-        if looks_html and is_mcx:
-            entry["outcome"] = "blocked"
-            entry["note"] = "HTTP 200 but HTML where JSON was expected (challenge page?)"
-            return entry
-        try:
-            obj = json.loads(body.decode("utf-8-sig"))
-        except (ValueError, UnicodeDecodeError) as exc:
-            entry["outcome"] = "parse_error"
-            entry["note"] = f"not JSON: {exc}"[:300]
-            return entry
-        rows = _json_data_rows(obj)
-        entry["rows"] = None if rows is None else len(rows)
-        entry["outcome"] = "empty" if rows is not None and len(rows) == 0 else "ok"
-        return entry
-    entry["outcome"] = "ok" if body else "empty"
+    if got.outcome == "ok" or got.outcome == "empty":
+        if expect == "json":
+            try:
+                obj = json.loads(body.decode("utf-8-sig"))
+            except (ValueError, UnicodeDecodeError) as exc:
+                entry["outcome"] = "parse_error"
+                entry["note"] = f"not JSON: {exc}"[:300]
+                return entry
+            rows = _json_data_rows(obj)
+            entry["rows"] = None if rows is None else len(rows)
+            entry["outcome"] = "empty" if rows is not None and len(rows) == 0 else "ok"
     return entry
 
 
@@ -361,7 +342,7 @@ class Runner:
         url = MCX_BASE + path
         entry = fetch_once(
             session, url, params=params, headers=headers, expect=expect, raw_path=raw_path,
-            source=source, subcommand=subcommand, out_dir=self.out_dir,
+            source=source, subcommand=subcommand, out_dir=self.out_dir, max_hops=0,  # MCX never needs a redirect
         )
         block_anyway = False
         if enrich is not None and entry["outcome"] in OK_OUTCOMES:
@@ -377,18 +358,23 @@ class Runner:
             print(f"MCX blocked ({entry['http_status']}): stopping MCX for {MCX_COOLDOWN_S} s")
             self.mcx_stopped = True
             entry["_blocked"] = True
+        elif entry.get("cooldown") == "soft":
+            reason = f"{entry['http_status'] or entry['outcome']} from {url}"
+            self.guards["mcx"].record_block(reason, cooldown_s=MCX_SOFT_COOLDOWN_S)
+            print(f"MCX soft block ({entry['http_status'] or entry['outcome']}): stopping MCX for {MCX_SOFT_COOLDOWN_S} s")
+            self.mcx_stopped = True
         elif entry["outcome"] not in OK_OUTCOMES:
-            self.mcx_stopped = True  # timeout / http_error / oversized: do not push further
+            self.mcx_stopped = True  # oversized / other failure: do not push further
         return entry
 
     # -- non-MCX
     def http_fetch(self, *, guard, subcommand, source, url, params, headers, expect, subdir, ext, enrich=None,
-                   note_prefix=""):
-        self.guards[guard].acquire()
+                   note_prefix="", allowed=None, max_hops=0):
         raw_path = new_raw_path(self.out_dir, subdir, re.sub(r"\W+", "-", source), ext)
         entry = fetch_once(
             self.http(), url, params=params, headers=headers, expect=expect, raw_path=raw_path,
-            source=source, subcommand=subcommand, out_dir=self.out_dir,
+            source=source, subcommand=subcommand, out_dir=self.out_dir, allowed=allowed, max_hops=max_hops,
+            before_request=self.guards[guard].acquire,  # every hop is rate-limited too
         )
         if enrich is not None and entry["outcome"] in OK_OUTCOMES:
             try:
@@ -417,7 +403,7 @@ def make_guards(out_dir: Path, clock=time.time, sleep=time.sleep, *, state_path=
 
 
 def _exit_for(entries: list[dict]) -> int:
-    if any(e.get("_blocked") for e in entries):
+    if any(e.get("_blocked") or e["outcome"] == "disallowed_redirect" for e in entries):
         return 2
     return 0 if all(e["outcome"] in OK_OUTCOMES for e in entries) else 1
 
@@ -577,6 +563,11 @@ def cmd_yahoo(r: Runner, args) -> int:
     return _exit_for(done)
 
 
+def check_gnews_url(url: str) -> bool:
+    p = urlparse(url)
+    return p.scheme == "https" and (p.hostname or "").lower() == "news.google.com" and not p.username
+
+
 def cmd_gnews(r: Runner, args) -> int:
     done: list[dict] = []
     for query in args.query:
@@ -584,6 +575,7 @@ def cmd_gnews(r: Runner, args) -> int:
         entry = r.http_fetch(
             guard="gnews", subcommand="gnews", source="gnews", url=url, params=None, headers=None,
             expect="xml", subdir="gnews", ext="xml", enrich=_feed_note, note_prefix=f"query={query!r}; ",
+            allowed=check_gnews_url, max_hops=3,
         )
         done.append(entry)
         if entry["http_status"] == 429:
@@ -610,6 +602,7 @@ def cmd_rss(r: Runner, args) -> int:
         r.http_fetch(
             guard="rss", subcommand="rss", source="rss-extra" if extra else "rss", url=url, params=None,
             headers=None, expect="any" if extra else "xml", subdir="rss", ext="xml", enrich=_feed_note,
+            allowed=check_rss_url, max_hops=3,
         )
         for url in urls
     ]
