@@ -72,7 +72,7 @@ Decimal phases appear between their surrounding integers in numeric order.
   2. With `update.bat` registered in Windows Task Scheduler, the update runs every night without the app open and catches up after a missed start; the new rows are in the database the next morning
   3. When one source errors, returns nothing, or returns an HTML error response instead of data, the other sources still update and the failure and its reason are recorded in the fetch log
   4. Running the update twice in a row, or two runs overlapping, creates no duplicate headlines or contract rows and corrupts nothing; a story found by two searches is stored once, with both its published time and its first-fetched time
-**Plans**: 7/14 plans executed
+**Plans**: 8/14 plans executed
 **Wave 1**
 - [x] 02-01: D-01/D-08 past-date bhavcopy retry (one request, Ankesh present), outcome recorded, UAT item 2 closed
 
@@ -91,7 +91,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 - [x] 02-08: Task Scheduler registration script for 08:00, 14:00, 20:30 IST and log-on (D-09), README
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 02-07: All four official feeds (RBI, SEBI, PIB unfiltered), D-06 insert-only seed sync, overlap warning
+- [x] 02-07: All four official feeds (RBI, SEBI, PIB unfiltered), D-06 insert-only seed sync, overlap warning
 - [ ] 02-09: Bhavcopy page parser and validation gate, futures tables, near-month view, ledger, gzipped raw archive (D-04, D-05)
 
 **Wave 7** *(blocked on Wave 6 completion)*
@@ -264,7 +264,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 →
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Source Spike and Local Store | 11/11 | In Progress | - |
-| 2. Nightly Futures and News Collection | 7/14 | In Progress | - |
+| 2. Nightly Futures and News Collection | 8/14 | In Progress | - |
 | 3. Ten-Year History on One Calendar | 0/TBD | Not started | - |
 | 4. App Shell and Overview | 0/TBD | Not started | - |
 | 5. Tracking Page | 0/TBD | Not started | - |

@@ -70,3 +70,15 @@ def insert_announcements(
         conn.execute("ROLLBACK")
         raise
     return new
+
+
+def stored_link_keys(conn: sqlite3.Connection, item_id: int) -> set[str]:
+    """Every link_key already stored for one watchlist item."""
+    return {
+        r[0] for r in conn.execute("SELECT link_key FROM announcements WHERE item_id = ?", (item_id,))
+    }
+
+
+def count_for_item(conn: sqlite3.Connection, item_id: int) -> int:
+    """How many announcements are stored for one watchlist item."""
+    return conn.execute("SELECT COUNT(*) FROM announcements WHERE item_id = ?", (item_id,)).fetchone()[0]

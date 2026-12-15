@@ -154,7 +154,7 @@ def run_update(started_by: str = "cli", *, deps: Deps | None = None) -> int:
         except Exception as exc:
             log.error("watchlist seed failed: %s", one_line(f"{type(exc).__name__}: {exc}"))
             failed_seed = _crash_result("watchlist_seed", exc)
-            failed_seed.reason = "seed_failed"
+            failed_seed.reason = "seed_unreadable"
             record(failed_seed, at, t0)
 
         for name, step in list(STEPS):

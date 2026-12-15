@@ -1,4 +1,4 @@
-"""Official feeds (RBI first; SEBI and PIB parsers arrive in plan 02-07): classify, then parse.
+"""Official feeds (RBI, SEBI, PIB): classify, then parse.
 
 A response is classified BEFORE it is parsed (Pitfall 1): feedparser does not flag an HTML
 error page (it returns version "" and zero entries without raising), so an "Access Denied" page
@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import html
 import re
-from datetime import timezone
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
@@ -117,6 +117,10 @@ def html_to_text(markup: str | None, limit: int = SUMMARY_LIMIT) -> str:
     return text[:limit].rstrip()
 
 
+class FeedLanguageError(ValueError):
+    """The feed is not in English (PIB serves a Hindi feed when the URL lacks ``&reg=3``)."""
+
+
 def _clean_title(title: str | None) -> str:
     return " ".join((title or "").split())
 
@@ -164,8 +168,89 @@ def parse_rbi(body: bytes) -> list[AnnouncementRow]:
     return rows
 
 
+def parse_sebi(body: bytes) -> list[AnnouncementRow]:
+    """SEBI feed -> announcement rows.
+
+    pubDate is a date with an offset and no time ("11 Dec, 2026 +0530"), which feedparser does not
+    understand, so it is parsed here. published_at stays None (no time of day is given) and the
+    date precision is "date". An unreadable date keeps the raw text with precision "none".
+    """
+    parsed = feedparser.parse(body)
+    rows: list[AnnouncementRow] = []
+    for entry in parsed.get("entries", []):
+        link = (entry.get("link") or "").strip()
+        if not link:
+            continue
+        raw = (entry.get("published") or "").strip() or None
+        published_date = None
+        precision = "none"
+        if raw:
+            try:
+                published_date = datetime.strptime(raw, "%d %b, %Y %z").date().isoformat()
+                precision = "date"
+            except ValueError:
+                pass
+        rows.append(
+            AnnouncementRow(
+                publisher="SEBI",
+                link_key=normalise_link(link),
+                link=link,
+                title=_clean_title(entry.get("title")) or "(no title)",
+                summary_text=html_to_text(entry.get("summary")) or None,
+                published_raw=raw,
+                published_at=None,
+                published_date=published_date,
+                date_precision=precision,
+            )
+        )
+    return rows
+
+
+def _mostly_non_ascii(text: str) -> bool:
+    letters = [c for c in text if c.isalpha()]
+    if not letters:
+        return False
+    return sum(1 for c in letters if ord(c) > 127) * 2 > len(letters)
+
+
+def parse_pib(body: bytes) -> list[AnnouncementRow]:
+    """PIB all-ministry press-release feed -> announcement rows, unfiltered.
+
+    The feed carries no dates, so published_* stay None with precision "none" (first_seen_at is the
+    date). Raises FeedLanguageError when the first title is not English. Phase 8 filters by topic
+    at read time; nothing is dropped here.
+    """
+    parsed = feedparser.parse(body)
+    entries = parsed.get("entries", [])
+    if entries and _mostly_non_ascii(_clean_title(entries[0].get("title"))):
+        raise FeedLanguageError("first title is not English; the feed URL may have landed on Hindi")
+    rows: list[AnnouncementRow] = []
+    for entry in entries:
+        link = (entry.get("link") or "").strip()
+        if not link:
+            continue
+        rows.append(
+            AnnouncementRow(
+                publisher="PIB",
+                link_key=normalise_link(link),
+                link=link,
+                title=_clean_title(entry.get("title")) or "(no title)",
+                summary_text=None,
+                published_raw=None,
+                published_at=None,
+                published_date=None,
+                date_precision="none",
+            )
+        )
+    return rows
+
+
+_PARSERS = {"RBI": parse_rbi, "SEBI": parse_sebi, "PIB": parse_pib}
+
+
 def parse_feed(publisher: str, body: bytes) -> list[AnnouncementRow]:
-    """Dispatch on the publisher. SEBI and PIB parsers are added by plan 02-07."""
-    if publisher == "RBI":
-        return parse_rbi(body)
-    raise ValueError(f"no parser for publisher {publisher!r} yet")
+    """Dispatch on the publisher (RBI, SEBI, PIB); ValueError for anything else."""
+    parser = _PARSERS.get(publisher)
+    if parser is None:
+        raise ValueError(f"no parser for publisher {publisher!r}")
+    return parser(body)

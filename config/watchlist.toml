@@ -1,5 +1,8 @@
-# What the app tracks. Set enabled = false to pause an item without deleting it.
-# More items get added from the Tracking page later; this file is the starting set.
+# This file is the SEED for the watchlist, not the truth. On each update run, every entry here that
+# is not yet in the database is copied into it (insert only). The DATABASE is the truth: once an
+# item exists there, editing or deleting its entry in this file changes nothing, and nothing is
+# ever deleted from the database. Switching items on and off happens in the app later.
+# New entries added here do get picked up on the next run.
 
 [instruments.mcx_aluminium]
 source = "mcx"
@@ -26,11 +29,27 @@ source = "mcx"
 symbol = "NICKEL"
 enabled = false
 
-# Official announcement feeds. This file only seeds the database watchlist: an item already in
-# the database is never changed by this file (the database wins), and nothing is ever deleted.
+# Official announcement feeds, archived as the feeds showed them. PIB is stored unfiltered (all
+# ministries); the app filters at read time.
 [feeds.rbi_press]
 publisher = "RBI"
 url = "https://rbi.org.in/pressreleases_rss.xml"
 enabled = true
 
-# News searches and the other official feeds are added in plans 02-07 and 02-11.
+[feeds.rbi_notifications]
+publisher = "RBI"
+url = "https://rbi.org.in/notifications_rss.xml"
+enabled = true
+
+[feeds.sebi]
+publisher = "SEBI"
+url = "https://www.sebi.gov.in/sebirss.xml"
+enabled = true
+
+# "&reg=3" keeps the English feed; without it PIB can redirect to a Hindi one.
+[feeds.pib_press]
+publisher = "PIB"
+url = "https://www.pib.gov.in/RssMain.aspx?ModId=6&Lang=1&Regid=3&reg=3"
+enabled = true
+
+# News searches are added in plan 02-11.

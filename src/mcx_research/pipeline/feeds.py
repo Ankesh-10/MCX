@@ -14,10 +14,10 @@ import time
 
 from mcx_research.loaders.http_fetch import fetch
 from mcx_research.loaders.rate_guard import GuardRefused
-from mcx_research.loaders.rss_feeds import check_feed_url, classify_feed, parse_feed
+from mcx_research.loaders.rss_feeds import FeedLanguageError, check_feed_url, classify_feed, parse_feed
 from mcx_research.pipeline.common import RunContext, StepResult
 from mcx_research.pipeline.runlog import one_line
-from mcx_research.store.announcements import insert_announcements
+from mcx_research.store.announcements import count_for_item, insert_announcements, stored_link_keys
 from mcx_research.store.watchlist import WatchItem, enabled_items
 
 FETCH_TIMEOUT_S = 30
@@ -77,6 +77,10 @@ def _run_item(ctx: RunContext, item: WatchItem, name: str) -> StepResult:
 
     try:
         rows = parse_feed(str(item.params.get("publisher") or ""), fetched.body)
+    except FeedLanguageError as exc:
+        result.status, result.reason = "error", "not_english"
+        result.message = one_line(exc)
+        return result
     except Exception as exc:
         result.status, result.reason = "error", "parse_error"
         result.message = one_line(f"{type(exc).__name__}: {exc}")
@@ -87,6 +91,14 @@ def _run_item(ctx: RunContext, item: WatchItem, name: str) -> StepResult:
         result.status, result.reason = "empty", "zero_entries"
         result.message = "feed parsed but held no usable items"
         return result
+
+    # The feeds keep only a short window (RBI 10 items). When the feed already has stored rows and
+    # none of the fetched links is among them, items probably scrolled out between runs; say so
+    # in the log but keep the status ok (RESEARCH Pitfall 9).
+    if count_for_item(ctx.conn, item.item_id) > 0 and not (
+        {r.link_key for r in rows} & stored_link_keys(ctx.conn, item.item_id)
+    ):
+        result.message = "no overlap with stored items; items may have been missed"
 
     result.rows_new = insert_announcements(ctx.conn, rows, item_id=item.item_id, run_id=ctx.run_id)
     dates = sorted(r.published_date for r in rows if r.published_date)

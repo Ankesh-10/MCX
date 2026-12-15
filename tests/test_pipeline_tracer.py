@@ -18,7 +18,6 @@ from pathlib import Path
 import pytest
 
 from mcx_research import paths
-from mcx_research.config import load_watchlist
 from mcx_research.db import connect, load_migrations
 from mcx_research.loaders import rss_feeds
 from mcx_research.loaders.guards import make_guards
@@ -93,7 +92,9 @@ def make_deps(tmp_path, session, watchlist=None):
         guards_factory=lambda clock, sleep: make_guards(
             tmp_path / "rate_state.json", clock=clock, sleep=lambda s: None, carry_over=False
         ),
-        load_watchlist=(lambda: watchlist) if watchlist is not None else load_watchlist,
+        # the tracer tests serve only the RBI press feed, so they seed only that feed (the real
+        # config/watchlist.toml now lists four feeds; tests/test_rss_feeds.py covers those)
+        load_watchlist=lambda: watchlist if watchlist is not None else feed_watchlist(),
         clock=FakeClock(),
         sleep=lambda s: None,
     )
@@ -333,7 +334,7 @@ def test_malformed_seed_does_not_stop_the_run(tmp_path):
     # the database has no feed item yet, so only the seed failure is logged
     assert run_update("cli", deps=deps) == EXIT_FAILED
     log = rows(tmp_path, "SELECT source, status, reason FROM fetch_log")
-    assert [(r["source"], r["status"], r["reason"]) for r in log] == [("watchlist_seed", "error", "seed_failed")]
+    assert [(r["source"], r["status"], r["reason"]) for r in log] == [("watchlist_seed", "error", "seed_unreadable")]
 
 
 def test_disallowed_seed_url_not_fetched(tmp_path):
