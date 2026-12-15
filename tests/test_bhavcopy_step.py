@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from mcx_research.config import load_watchlist
 from mcx_research.db import connect
 from mcx_research.loaders.guards import MCX_HARD_COOLDOWN_S, MCX_SOFT_COOLDOWN_S, make_guards
 from mcx_research.loaders.mcx_bhavcopy import BhavcopyValidationError, parse_page
@@ -482,6 +483,13 @@ class HttpSession:
         pass
 
 
+def mcx_and_feeds_seed():
+    """The real seed file without its Google News searches (those have tests/test_google_news.py)."""
+    seed = load_watchlist()
+    seed.pop("searches", None)
+    return seed
+
+
 def make_deps(tmp_path, mcx_queue, *, factory_error=None, clock=None):
     """Real seed file (mcx_aluminium and four feeds), fake MCX and HTTP sessions, tmp everything."""
     mcx_sessions: list[FakeMcxSession] = []
@@ -496,6 +504,7 @@ def make_deps(tmp_path, mcx_queue, *, factory_error=None, clock=None):
     deps = Deps(
         connect=lambda: connect(tmp_path / "t.db"),
         session_factory=HttpSession,
+        load_watchlist=mcx_and_feeds_seed,
         guards_factory=lambda clock, sleep: make_guards(
             tmp_path / "rate_state.json", clock=clock, sleep=lambda s: None, carry_over=False
         ),

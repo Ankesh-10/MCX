@@ -52,4 +52,30 @@ publisher = "PIB"
 url = "https://www.pib.gov.in/RssMain.aspx?ModId=6&Lang=1&Regid=3&reg=3"
 enabled = true
 
-# News searches are added in plan 02-11.
+# Google News searches (English, India edition), each limited to the last window_days days with
+# Google's when:Nd operator. A story found by several searches is stored once. Eight seconds are
+# kept between searches.
+[searches.mcx_aluminium]
+query = "MCX aluminium"
+window_days = 7
+enabled = true
+
+[searches.aluminium_price_india]
+query = "aluminium price India"
+window_days = 7
+enabled = true
+
+[searches.aluminium_import_duty]
+query = "India aluminium import duty"
+window_days = 7
+enabled = true
+
+[searches.india_metal_policy]
+query = "India metal import duty policy"
+window_days = 7
+enabled = true
+
+[searches.rbi_policy]
+query = "RBI monetary policy"
+window_days = 7
+enabled = true

@@ -30,6 +30,7 @@ from mcx_research.paths import UPDATE_LOCK
 from mcx_research.pipeline.bhavcopy import run_bhavcopy
 from mcx_research.pipeline.common import RunContext, StepResult
 from mcx_research.pipeline.feeds import run_feeds
+from mcx_research.pipeline.news import run_news
 from mcx_research.pipeline.runlog import LOGGER_NAME, configure_logging, now_ist_text, one_line
 from mcx_research.store.runs import finish_run, log_fetch, start_run
 from mcx_research.store.timeutil import utc_text
@@ -104,10 +105,12 @@ class Deps:
 
 # Source order: mcx -> rss -> google_news (RESEARCH Pattern 5). MCX goes first because its data
 # cannot be recovered and the PC may sleep mid-run; every step is isolated, so its failure
-# never stops the feeds. Plan 02-11 appends ("google_news", ...). Read at call time by run_update.
+# never stops the feeds. Google News goes last: it is the slowest (8 s between searches) and
+# the one most likely to be rate-limited. Read at call time by run_update.
 STEPS: list[tuple[str, Callable[[RunContext], list[StepResult]]]] = [
     ("mcx_bhavcopy", run_bhavcopy),
     ("feeds", run_feeds),
+    ("google_news", run_news),
 ]
 
 
