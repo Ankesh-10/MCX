@@ -105,22 +105,39 @@ def upsert_rows(
 
     skipped_blank counts blank incoming value cells that were not written.
     unchanged counts stored rows where no cell was filled or revised.
+    A batch that holds the same (cleaned) key twice raises ValueError before
+    anything is written (WR-09); callers de-duplicate first.
     """
     _check_identifiers(conn, table, key_cols, value_cols)
     # Identifiers passed the check above, so they are the only text put into SQL.
     where = " AND ".join(f"{c} = ?" for c in key_cols)
     select_sql = f"SELECT {', '.join(value_cols)} FROM {table} WHERE {where}"
+    # Materialise first (rows may be a generator) and clean every key once,
+    # before the write transaction, so a bad or repeated key writes nothing.
+    batch = list(rows)
+    keys: list[list[object]] = []
+    first_seen: dict[tuple[object, ...], int] = {}
+    for index, row in enumerate(batch):
+        key = []
+        for col in key_cols:
+            cleaned = clean_value(row.get(col))
+            if cleaned is None:
+                raise ValueError(f"blank key column {col!r}")
+            key.append(cleaned)
+        as_tuple = tuple(key)
+        if as_tuple in first_seen:
+            raise ValueError(
+                f"duplicate key in batch for {table}: {as_tuple!r} "
+                f"(rows {first_seen[as_tuple]} and {index}); "
+                "de-duplicate the rows before calling upsert_rows"
+            )
+        first_seen[as_tuple] = index
+        keys.append(key)
     report = UpsertReport()
     changed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     conn.execute("BEGIN IMMEDIATE")
     try:
-        for row in rows:
-            key = []
-            for col in key_cols:
-                cleaned = clean_value(row.get(col))
-                if cleaned is None:
-                    raise ValueError(f"blank key column {col!r}")
-                key.append(cleaned)
+        for row, key in zip(batch, keys):
             incoming = {c: clean_value(row.get(c)) for c in value_cols}
             stored = conn.execute(select_sql, key).fetchone()
             if stored is None:

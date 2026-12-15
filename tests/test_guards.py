@@ -11,7 +11,8 @@ from mcx_research.loaders.guards import (
     carry_over_legacy_state,
     make_guards,
 )
-from mcx_research.paths import RATE_STATE, ROOT
+from mcx_research import paths
+from mcx_research.paths import ROOT
 
 NOW = 1_800_000_000.0  # fixed clock; its IST date is what the carried state is written for
 
@@ -46,7 +47,7 @@ def test_make_guards_ignores_out_dir(tmp_path):
     a = ss.make_guards(tmp_path / "a", carry_over=False)
     b = ss.make_guards(tmp_path / "b", carry_over=False)
     for guard_set in (a, b):
-        assert all(g.state_path == RATE_STATE for g in guard_set.values())
+        assert all(g.state_path == paths.RATE_STATE for g in guard_set.values())
 
 
 def test_carry_over_copies_legacy_once(tmp_path):

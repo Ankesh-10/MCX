@@ -221,5 +221,46 @@ def test_revision_trail_append_only(conn):
     assert conn.execute("SELECT COUNT(*) FROM value_revisions").fetchone()[0] == 1
 
 
+def test_duplicate_key_in_batch_raises(conn):
+    with pytest.raises(ValueError) as caught:
+        _up(conn, [_base(close=1.0), _base(close=2.0)])
+    assert "duplicate key" in str(caught.value)
+    assert "test_series" in str(caught.value)
+    assert conn.execute("SELECT COUNT(*) FROM test_series").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM value_revisions").fetchone()[0] == 0
+    assert not conn.in_transaction
+
+
+def test_duplicate_key_after_cleaning_raises(conn):
+    with pytest.raises(ValueError, match="duplicate key"):
+        _up(conn, [_base(), _base(series="  AL  ")])
+    assert conn.execute("SELECT COUNT(*) FROM test_series").fetchone()[0] == 0
+    with pytest.raises(ValueError, match="duplicate key"):
+        _up(conn, [_base(series=np.str_("AL")), _base()])
+    assert conn.execute("SELECT COUNT(*) FROM test_series").fetchone()[0] == 0
+
+
+def test_duplicate_key_with_stored_row_changes_nothing(conn):
+    _up(conn, [_base(close=305.0)])
+    with pytest.raises(ValueError, match="duplicate key"):
+        _up(conn, [_base(close=306.0), _base(close=307.0)])
+    assert _row(conn)["close"] == 305.0
+    assert conn.execute("SELECT COUNT(*) FROM value_revisions").fetchone()[0] == 0
+    assert not conn.in_transaction
+
+
+def test_duplicate_key_in_generator_batch_raises(conn):
+    with pytest.raises(ValueError, match="duplicate key"):
+        _up(conn, (_base(close=c) for c in (1.0, 2.0)))
+    assert conn.execute("SELECT COUNT(*) FROM test_series").fetchone()[0] == 0
+
+
+def test_distinct_keys_still_upsert(conn):
+    report = _up(conn, [_base(), _base(date="2026-01-03")])
+    assert report.inserted == 2
+    assert report.revised == 0
+    assert conn.execute("SELECT COUNT(*) FROM test_series").fetchone()[0] == 2
+
+
 def test_module_exports_only_chosen_policy():
     assert not hasattr(upsert, "POLICIES")
