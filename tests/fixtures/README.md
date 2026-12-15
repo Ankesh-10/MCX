@@ -42,6 +42,14 @@ Research tool for personal use, not investment advice.
 - requested date D: 2026-11-30 (every row's `Date` is `11/30/2026`)
 - kept: the original envelope (`IsSuccess`, `Message`, `Data`, `Metadata`) with `Data` (a plain list) cut from 168 rows to 17: all 14 rows whose stripped Symbol is ALUMINIUM or ALUMINI (7 contracts each, including the 30NOV2026 contract that expired that day), plus the first 3 FUTCOM rows of CARDAMOM to test filtering. Symbols keep their right-padding. Written with CRLF line endings like the other JSON fixtures.
 
+### tests/fixtures/mcx_bhavcopy/page_trimmed.html
+
+- fixture sha256: `84d56701408ae1b760348f75328c41ef8fd62e811b0864ed3bb692525d5d7998`
+- source raw_file: `mcx_bhavcopy/mcx-bhavcopy_20261212T114753_42f953.html` (manifest source `mcx-bhavcopy`; the whole page capture, 7,112,893 bytes)
+- source sha256 (from the manifest): `6b544c2b34512fb90b552bba017fa742b96f33ae0ded1a87ca97617c63530aa3`
+- fetched_at_utc: `2026-12-12T11:47:53Z`
+- kept: a minimal HTML document holding the original `<div id="bhavcopy-data" style="display:none;">` tag, its JSON row list cut from 17,815 rows to 79 whole row objects in original order (every FUTCOM row whose stripped Symbol is ALUMINI, ALUMINIUM, CARDAMOM, COPPER, CRUDEOIL, CRUDEOILM, GOLD, LEAD, NICKEL, SILVER, ZINC or ZINCMINI: 74 rows; the first 3 OPTFUT rows; the first 2 FUTIDX rows), the original `</div>` close, and the original `<input type="hidden" id="hdnUCDate" value="11/12/2026" />` element. Symbols keep their right-padding, every value and number format is untouched. Written with CRLF line endings between the wrapper lines (row JSON is one line), like the other fixtures.
+
 ## Yahoo
 
 Source: `yfinance.download` captures from plan 01-06 (one `ok` capture per ticker). Each fixture keeps the CSV header exactly as captured and whole data lines only.

@@ -9,6 +9,8 @@ Quirks encoded:
 - Bhavcopy dates are MM/DD/YYYY (month first), for example "12/11/2026" is 2026-12-11.
 - Bhavcopy symbols are right-padded with spaces ("ALUMINIUM    ").
 - ALUMINIUM (the standard contract) and ALUMINI (the mini) are different instruments.
+- Bhavcopy expiry dates read like "31DEC2026" and are parsed with an explicit month map.
+- Bhavcopy numbers can arrive as text ("1,234", "", "-"); the converters never raise on them.
 - Far-month bhavcopy rows with zero volume were not traded (open, high and low are 0).
 - The spot location for aluminium switched over the years (MUMBAI, THANE, RAIPUR).
 
@@ -19,7 +21,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -66,9 +68,54 @@ def is_aluminium(symbol: str) -> bool:
     return clean_symbol(symbol) == "ALUMINIUM"
 
 
+_MONTHS = {
+    "JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
+    "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
+}
+_EXPIRY_FORM = re.compile(r"^(\d{2})([A-Z]{3})(\d{4})$")
+
+
+def parse_expiry(text: str) -> str:
+    """ISO date for a bhavcopy expiry such as "31DEC2026" (explicit month map, no locale)."""
+    match = _EXPIRY_FORM.match(str(text).strip().upper())
+    if match is None or match.group(2) not in _MONTHS:
+        raise ValueError(f"not a DDMMMYYYY expiry date: {text!r}")
+    try:
+        return date(int(match.group(3)), _MONTHS[match.group(2)], int(match.group(1))).isoformat()
+    except ValueError as exc:
+        raise ValueError(f"not a real expiry date: {text!r}") from exc
+
+
+def to_float(value: object) -> float | None:
+    """A float from a number or text such as "1,234"; None for blank, "-" or unreadable text."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int | float):
+        number = float(value)
+    elif isinstance(value, str):
+        cleaned = value.replace(",", "").strip()
+        if not cleaned or cleaned == "-":
+            return None
+        try:
+            number = float(cleaned)
+        except ValueError:
+            return None
+    else:
+        return None
+    return None if number != number else number  # NaN is blank
+
+
+def to_int(value: object) -> int | None:
+    """An int from a number or text such as " 3519 " or "1,234"; None when not a whole number."""
+    number = to_float(value)
+    if number is None or number in (float("inf"), float("-inf")) or number != int(number):
+        return None
+    return int(number)
+
+
 def is_traded(row: Mapping[str, object]) -> bool:
-    """True when the bhavcopy row traded (volume above zero); volume may be text."""
-    return float(row["Volume"]) > 0  # type: ignore[arg-type]
+    """True when the bhavcopy row traded (volume above zero); volume may be text or blank."""
+    return (to_float(row.get("Volume")) or 0) > 0
 
 
 def location_changes(rows: Iterable[tuple[str, str]]) -> list[tuple[str, str, str]]:

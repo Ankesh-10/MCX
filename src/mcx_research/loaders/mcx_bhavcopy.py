@@ -1,0 +1,230 @@
+"""Parse and validate the MCX bhavcopy page (the last session's FUTCOM rows).
+
+The page at https://www.mcxindia.com/market-data/bhavcopy holds one hidden div,
+``<div id="bhavcopy-data" style="display:none;">[...]</div>``, with every instrument row of
+the last session as compact JSON, plus ``<input type="hidden" id="hdnUCDate" value="DD/MM/YYYY" />``.
+Row ``Date`` values are month first (MM/DD/YYYY); hdnUCDate is day first.
+
+``parse_page`` is the validation gate: it returns a snapshot only when the page passes every
+check, and raises ``BhavcopyValidationError`` (with a machine reason code) otherwise, so
+nothing from a truncated, challenge or format-changed page can reach the database (T-02-27).
+All FUTCOM rows are kept (D-04); OPTFUT, OPTIDX and FUTIDX rows are only counted.
+
+This module does no network access and holds no SQL: ``store/futures.py`` stores a snapshot.
+
+Research tool for personal use, not investment advice.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from datetime import date, datetime
+
+from mcx_research.loaders.mcx_quirks import (
+    clean_symbol,
+    is_traded,
+    parse_bhavcopy_date,
+    parse_expiry,
+    to_float,
+    to_int,
+)
+
+# A page with fewer FUTCOM rows than this is treated as truncated (RESEARCH assumption A4:
+# the real page held 161 FUTCOM rows). A named constant so it can be tuned.
+MIN_FUTCOM_ROWS = 50
+# The page shows the last session only; older than this many days means MCX did not refresh it.
+MAX_AGE_DAYS = 10
+
+INSTRUMENT = "FUTCOM"
+
+BHAV_DIV_RE = re.compile(
+    r'<div[^>]+id=["\']bhavcopy-data["\'][^>]*>(.*?)</div>', re.DOTALL
+)
+# The hdnUCDate input: attribute order is not fixed, so match the whole tag then read value.
+_HDN_TAG_RE = re.compile(r"<input\b[^>]*\bid=[\"']hdnUCDate[\"'][^>]*>", re.IGNORECASE)
+_VALUE_ATTR_RE = re.compile(r"\bvalue=[\"']([^\"']*)[\"']", re.IGNORECASE)
+_QUANTITY_RE = re.compile(r"^\s*(-?[\d,]*\.?\d+)")
+
+# Columns every FUTCOM row must carry (read by name, never by position).
+REQUIRED_COLUMNS = (
+    "Date",
+    "Symbol",
+    "ExpiryDate",
+    "Open",
+    "High",
+    "Low",
+    "Close",
+    "PreviousClose",
+    "Volume",
+    "VolumeInThousands",
+    "Value",
+    "OpenInterest",
+    "InstrumentName",
+)
+
+
+class BhavcopyValidationError(ValueError):
+    """The page failed the validation gate; nothing from it may be stored.
+
+    reason is a short machine code: no_bhavcopy_div, not_json, too_few_rows,
+    missing_columns, bad_value, mixed_dates, no_page_date, date_mismatch, future_date,
+    stale_date, duplicate_contract.
+    """
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(f"{reason}: {message}")
+        self.reason = reason
+        self.message = message
+
+
+@dataclass(frozen=True)
+class BhavSnapshot:
+    """One validated session: contract rows plus counts and non-fatal warnings."""
+
+    trade_date: str
+    page_date_text: str
+    rows: list[dict]
+    futcom_count: int
+    other_count: int
+    warnings: list[str] = field(default_factory=list)
+
+
+def _extract_rows(body: bytes) -> tuple[list[dict], str]:
+    """Gate steps 1: the div, its JSON, and the page date text."""
+    text = body.decode("utf-8", errors="replace")
+    div = BHAV_DIV_RE.search(text)
+    if div is None:
+        raise BhavcopyValidationError(
+            "no_bhavcopy_div", "the page has no bhavcopy-data div (format change or challenge page)"
+        )
+    try:
+        payload = json.loads(div.group(1))
+    except ValueError as exc:
+        raise BhavcopyValidationError("not_json", f"the bhavcopy-data div is not valid JSON ({exc})") from exc
+    if not isinstance(payload, list) or not all(isinstance(r, dict) for r in payload):
+        raise BhavcopyValidationError("not_json", "the bhavcopy-data JSON is not a list of rows")
+    tag = _HDN_TAG_RE.search(text)
+    value = _VALUE_ATTR_RE.search(tag.group(0)) if tag else None
+    page_date_text = value.group(1).strip() if value else ""
+    return payload, page_date_text
+
+
+def _quantity_thousands(text: object) -> float | None:
+    """The number in VolumeInThousands text such as '3519.000 KGS  '."""
+    if isinstance(text, int | float):
+        return to_float(text)
+    match = _QUANTITY_RE.match(str(text)) if text is not None else None
+    return to_float(match.group(1)) if match else None
+
+
+def _contract_row(raw: dict, trade_date: str) -> dict:
+    try:
+        expiry = parse_expiry(raw["ExpiryDate"])
+    except ValueError as exc:
+        raise BhavcopyValidationError("bad_value", str(exc)) from exc
+    return {
+        "trade_date": trade_date,
+        "symbol": clean_symbol(str(raw["Symbol"])),
+        "expiry_date": expiry,
+        "open": to_float(raw["Open"]),
+        "high": to_float(raw["High"]),
+        "low": to_float(raw["Low"]),
+        "close": to_float(raw["Close"]),
+        "previous_close": to_float(raw["PreviousClose"]),
+        "volume": to_int(raw["Volume"]),
+        "quantity_thousands": _quantity_thousands(raw["VolumeInThousands"]),
+        "value": to_float(raw["Value"]),
+        "open_interest": to_int(raw["OpenInterest"]),
+        "traded": 1 if is_traded(raw) else 0,
+        "instrument_name": str(raw["InstrumentName"]).strip(),
+        "raw_symbol": raw["Symbol"],
+        "raw_date": raw["Date"],
+        "raw_expiry": raw["ExpiryDate"],
+        "raw_volume_text": raw["VolumeInThousands"],
+        "date_display": raw.get("DateDisplay"),
+        "sltt": raw.get("sLTT"),
+        "strike_price": raw.get("StrikePrice"),
+        "option_type": raw.get("OptionType"),
+    }
+
+
+def parse_page(body: bytes, *, today: date) -> BhavSnapshot:
+    """Parse the bhavcopy page bytes; return a snapshot only if every gate check passes.
+
+    today is the current India date, passed in so the checks are testable.
+    """
+    payload, page_date_text = _extract_rows(body)
+
+    # Rows without InstrumentName cannot be classified: the format changed.
+    if any("InstrumentName" not in r for r in payload):
+        raise BhavcopyValidationError("missing_columns", "rows without InstrumentName")
+    futcom = [r for r in payload if str(r["InstrumentName"]).strip() == INSTRUMENT]
+    other_count = len(payload) - len(futcom)
+
+    if len(futcom) < MIN_FUTCOM_ROWS:
+        raise BhavcopyValidationError(
+            "too_few_rows",
+            f"{len(futcom)} FUTCOM rows of {len(payload)}; at least {MIN_FUTCOM_ROWS} expected "
+            "(truncated page?)",
+        )
+
+    missing = sorted({c for r in futcom for c in REQUIRED_COLUMNS if c not in r})
+    if missing:
+        raise BhavcopyValidationError("missing_columns", "FUTCOM rows lack: " + ", ".join(missing))
+
+    # One session date for the whole page, month first, cross-checked against hdnUCDate day first.
+    date_texts = {str(r["Date"]).strip() for r in futcom}
+    if len(date_texts) != 1:
+        raise BhavcopyValidationError(
+            "mixed_dates", "FUTCOM rows carry several dates: " + ", ".join(sorted(date_texts)[:5])
+        )
+    row_date_text = next(iter(date_texts))
+    try:
+        trade_date = parse_bhavcopy_date(row_date_text)
+    except ValueError as exc:
+        raise BhavcopyValidationError("bad_value", f"unreadable row Date {row_date_text!r}") from exc
+    if not page_date_text:
+        raise BhavcopyValidationError("no_page_date", "the page has no hdnUCDate value to cross-check")
+    try:
+        page_date = datetime.strptime(page_date_text, "%d/%m/%Y").date().isoformat()
+    except ValueError as exc:
+        raise BhavcopyValidationError(
+            "date_mismatch", f"row Date {row_date_text!r} but unreadable hdnUCDate {page_date_text!r}"
+        ) from exc
+    if page_date != trade_date:
+        raise BhavcopyValidationError(
+            "date_mismatch",
+            f"row Date {row_date_text!r} (month first) is {trade_date}, but hdnUCDate "
+            f"{page_date_text!r} (day first) is {page_date}",
+        )
+    trade = date.fromisoformat(trade_date)
+    if trade > today:
+        raise BhavcopyValidationError("future_date", f"trade date {trade_date} is after today {today}")
+    if (today - trade).days > MAX_AGE_DAYS:
+        raise BhavcopyValidationError(
+            "stale_date", f"trade date {trade_date} is more than {MAX_AGE_DAYS} days before {today}"
+        )
+
+    rows = [_contract_row(r, trade_date) for r in futcom]
+    seen: set[tuple[str, str]] = set()
+    for row in rows:
+        key = (row["symbol"], row["expiry_date"])
+        if key in seen:
+            raise BhavcopyValidationError(
+                "duplicate_contract", f"contract {key[0]} {key[1]} appears twice"
+            )
+        seen.add(key)
+
+    warnings: list[str] = []
+    if not any(row["symbol"] == "ALUMINIUM" for row in rows):
+        warnings.append("no ALUMINIUM row in the page for " + trade_date)
+    return BhavSnapshot(
+        trade_date=trade_date,
+        page_date_text=page_date_text,
+        rows=rows,
+        futcom_count=len(rows),
+        other_count=other_count,
+        warnings=warnings,
+    )
