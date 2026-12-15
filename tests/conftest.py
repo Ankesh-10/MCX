@@ -131,9 +131,26 @@ def _block_network(monkeypatch, request):
 # --------------------------------------------------------------------------- #
 
 
+_IN_SCRIPTS: dict[str, bool] = {}  # module file -> lives under scripts/ (resolved once per session)
+
+
+def _in_scripts(file: str) -> bool:
+    known = _IN_SCRIPTS.get(file)
+    if known is None:
+        try:
+            known = (_LIVE_ROOT / "scripts") in Path(file).resolve().parents
+        except OSError:
+            known = False
+        _IN_SCRIPTS[file] = known
+    return known
+
+
 def _watched_modules():
-    """Production modules whose globals and function defaults may hold live paths."""
-    scripts_dir = _LIVE_ROOT / "scripts"
+    """Production modules whose globals and function defaults may hold live paths.
+
+    Path.resolve() is a filesystem call on Windows; resolving all ~1,500 loaded modules before
+    every test made the suite ~30x slower (02-REVIEW WR-02), so each file is resolved once.
+    """
     for name, module in list(sys.modules.items()):
         if module is None:
             continue
@@ -141,12 +158,8 @@ def _watched_modules():
             yield name, module
             continue
         file = getattr(module, "__file__", None)
-        if file:
-            try:
-                if scripts_dir in Path(file).resolve().parents:
-                    yield name, module
-            except OSError:
-                continue
+        if file and _in_scripts(file):
+            yield name, module
 
 
 def _module_functions(name, module):

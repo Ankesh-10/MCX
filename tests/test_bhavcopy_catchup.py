@@ -32,7 +32,9 @@ from mcx_research.pipeline.bhavcopy import (
     CATCHUP_MAX_PER_RUN,
     CATCHUP_WINDOW_DAYS,
     PAST_URL,
+    UNUSABLE_MAX_ATTEMPTS,
     catchup_candidates,
+    retryable_unusable,
     run_bhavcopy,
     run_catchup,
 )
@@ -43,6 +45,7 @@ from mcx_research.store.futures import (
     record_unusable,
     store_snapshot,
     stored_days,
+    unusable_attempts,
 )
 from mcx_research.store.runs import log_fetch, start_run
 from mcx_research.store.timeutil import utc_text
@@ -125,6 +128,18 @@ def html_200(day):
 
 def not_json_200(day):
     return FakeResponse(200, b"this is not json at all", "text/plain")
+
+
+FAILED_ENVELOPES = [
+    b'{"IsSuccess": false, "Message": "Internal error", "Data": null}',
+    b'{"IsSuccess": false, "Message": "Too many requests", "Data": []}',
+    b'{"IsSuccess": null, "Data": null}',
+    b'{"IsSuccess": "false", "Data": null}',
+]
+
+
+def failed_envelope(day):
+    return FakeResponse(200, FAILED_ENVELOPES[0], JSON_TYPE)
 
 
 class FakeSession:
@@ -273,6 +288,15 @@ def test_parse_past_fixture_below_floor_by_default():
 )
 def test_parse_past_empty_is_no_data(body):
     assert parse_past_response(body, requested=D01_DATE) is None
+
+
+@pytest.mark.parametrize("body", FAILED_ENVELOPES)
+def test_parse_past_failed_envelope_is_not_a_holiday(body):
+    """02-REVIEW CR-01: IsSuccess present and not true is a server failure, never 'no rows'."""
+    with pytest.raises(BhavcopyValidationError) as exc:
+        parse_past_response(body, requested=D01_DATE)
+    assert exc.value.reason == "bad_envelope"
+    assert exc.value.reason not in PER_DATE_REASONS  # so the catch-up writes no ledger row
 
 
 def test_parse_past_wrong_date_refused():
@@ -508,7 +532,7 @@ def test_non_data_answers_do_not_block_older_gaps(env):
     assert len(env.past_params) == 2  # exactly two past requests: unusable stops the catch-up
     assert env.ledger("2026-12-11")["status"] == "no_data"
     unusable = env.ledger("2026-12-10")
-    assert (unusable["status"], unusable["note"], unusable["futcom_rows"]) == ("unusable", "date_mismatch", 0)
+    assert (unusable["status"], unusable["note"], unusable["futcom_rows"]) == ("unusable", "date_mismatch; attempts=1; last=2026-12-15", 0)
     assert unusable["raw_file"] and (env.raw_root / unusable["raw_file"]).is_file()
     assert night1[2].bad and not env.ctx.mcx_stopped  # a bad answer, but no MCX block
     assert env.mcx_state().get("blocked_until", 0) in (0, None)
@@ -524,8 +548,63 @@ def test_non_data_answers_do_not_block_older_gaps(env):
 def test_too_few_rows_is_unusable_too(env):
     results = env.run(ist(2026, 12, 15), date(2026, 12, 14), too_short)
     assert statuses(results)[1:] == [("2026-12-11", "error", "too_few_rows")]
-    assert env.ledger("2026-12-11")["note"] == "too_few_rows"
+    assert env.ledger("2026-12-11")["note"] == "too_few_rows; attempts=1; last=2026-12-15"
     assert len(env.past_params) == 1
+
+
+def test_record_unusable_counts_attempts(tmp_db):
+    """02-REVIEW WR-01: with attempted_on, a repeat failure counts one more attempt."""
+    assert record_unusable(tmp_db, "2026-12-11", reason="too_few_rows", raw_file="a", raw_sha256="a" * 64,
+                           attempted_on="2026-12-15")
+    assert unusable_attempts(tmp_db)["2026-12-11"] == (1, "2026-12-15")
+    assert record_unusable(tmp_db, "2026-12-11", reason="bad_value", raw_file="b", raw_sha256="b" * 64,
+                           attempted_on="2026-12-18")
+    assert unusable_attempts(tmp_db)["2026-12-11"] == (2, "2026-12-18")
+    row = tmp_db.execute("SELECT note, raw_file FROM mcx_bhavcopy_days WHERE trade_date = '2026-12-11'").fetchone()
+    assert (row["note"], row["raw_file"]) == ("bad_value; attempts=2; last=2026-12-18", "b")
+    # a legacy row without a count is one attempt on its first-fetched day, and counts on from there
+    assert record_unusable(tmp_db, "2026-12-10", reason="date_mismatch", raw_file=None, raw_sha256=None)
+    attempts, _ = unusable_attempts(tmp_db)["2026-12-10"]
+    assert attempts == 1
+    assert record_unusable(tmp_db, "2026-12-10", reason="date_mismatch", raw_file=None, raw_sha256=None,
+                           attempted_on="2026-12-20")
+    assert unusable_attempts(tmp_db)["2026-12-10"] == (2, "2026-12-20")
+    # stored and no_data days are never touched
+    assert record_no_data(tmp_db, "2026-12-09", raw_file=None, raw_sha256=None)
+    assert not record_unusable(tmp_db, "2026-12-09", reason="too_few_rows", raw_file=None, raw_sha256=None,
+                               attempted_on="2026-12-20")
+    assert "2026-12-09" not in unusable_attempts(tmp_db)
+
+
+def test_retryable_unusable_waits_and_gives_up(tmp_db):
+    record_unusable(tmp_db, "2026-12-11", reason="too_few_rows", raw_file=None, raw_sha256=None,
+                    attempted_on="2026-12-15")
+    assert retryable_unusable(tmp_db, date(2026, 12, 17)) == set()  # only 2 days later
+    assert retryable_unusable(tmp_db, date(2026, 12, 18)) == {"2026-12-11"}
+    for n in range(2, UNUSABLE_MAX_ATTEMPTS + 1):
+        record_unusable(tmp_db, "2026-12-11", reason="too_few_rows", raw_file=None, raw_sha256=None,
+                        attempted_on=f"2026-12-{15 + 3 * (n - 1)}")
+    assert unusable_attempts(tmp_db)["2026-12-11"][0] == UNUSABLE_MAX_ATTEMPTS
+    assert retryable_unusable(tmp_db, date(2027, 1, 10)) == set()  # given up after the last attempt
+
+
+def test_unusable_date_is_asked_again_after_three_days(env):
+    """02-REVIEW WR-01: one bad answer no longer loses the date for good."""
+    env.run(ist(2026, 12, 15), date(2026, 12, 14), too_short)
+    assert env.ledger("2026-12-11")["status"] == "unusable"
+    env.run(ist(2026, 12, 16), date(2026, 12, 15))
+    assert "11/12/2026" not in env.past_params  # too soon
+    env.run(ist(2026, 12, 18), date(2026, 12, 17))
+    assert "11/12/2026" in env.past_params
+    row = env.ledger("2026-12-11")
+    assert row["status"] == "stored" and row["note"].startswith("was unusable: too_few_rows")
+
+
+def test_unusable_retry_failing_again_counts_an_attempt(env):
+    env.run(ist(2026, 12, 15), date(2026, 12, 14), too_short)
+    env.run(ist(2026, 12, 18), date(2026, 12, 17), ok, ok, too_short)  # 12-16, 12-15, then 12-11 again
+    assert env.past_params == ["16/12/2026", "15/12/2026", "11/12/2026"]
+    assert env.ledger("2026-12-11")["note"] == "too_few_rows; attempts=2; last=2026-12-18"
 
 
 @pytest.mark.parametrize(
@@ -536,6 +615,9 @@ def test_too_few_rows_is_unusable_too(env):
         (code(429), "http_429", MCX_SOFT_COOLDOWN_S),
         (code(503), "http_503", MCX_SOFT_COOLDOWN_S),
         (code(403), "http_403", MCX_HARD_COOLDOWN_S),
+        (code(404, b"<html>Not Found</html>"), "http_404", MCX_HARD_COOLDOWN_S),
+        (code(404), "http_404", MCX_HARD_COOLDOWN_S),
+        (failed_envelope, "bad_envelope", MCX_HARD_COOLDOWN_S),
         (TimeoutError("read timed out"), "timeout", MCX_SOFT_COOLDOWN_S),
         (ConnectionError("connection reset"), "connection_error", MCX_SOFT_COOLDOWN_S),
     ],
@@ -564,29 +646,39 @@ def test_block_stops_catchup(env):
     assert env.past_params == ["11/12/2026", "10/12/2026"]  # no third request
     assert env.mcx_state()["blocked_until"] == env.now + MCX_HARD_COOLDOWN_S
     row = env.ledger("2026-12-10")
-    assert (row["status"], row["note"], row["source"]) == ("unusable", "http_404", "past_date")
-    assert row["raw_file"] and (env.raw_root / row["raw_file"]).is_file()
+    assert row is None  # 02-REVIEW CR-02: a 404 is a block, the date stays askable
+    assert results[2].raw_file and (env.raw_root / results[2].raw_file).is_file()  # body kept
     assert env.ctx.mcx_stopped
 
 
 def test_404_with_empty_body_has_no_raw_file(env):
-    env.run(ist(2026, 12, 15), date(2026, 12, 14), code(404))
-    row = env.ledger("2026-12-11")
-    assert (row["status"], row["note"], row["raw_file"]) == ("unusable", "http_404", None)
+    results = env.run(ist(2026, 12, 15), date(2026, 12, 14), code(404))
+    assert results[1].raw_file is None
+    assert env.ledger("2026-12-11") is None
 
 
-def test_404_date_does_not_hold_older_gaps(env):
+def test_404_date_is_asked_again_next_night(env):
+    """02-REVIEW CR-02: a 404 night must not burn the date; the next night asks it first again."""
     night1 = env.run(ist(2026, 12, 15), date(2026, 12, 14), code(404, b"<html>nf</html>"))
     assert statuses(night1)[1:] == [("2026-12-11", "blocked", "http_404")]
     assert env.past_params == ["11/12/2026"]
     assert env.mcx_state()["blocked_until"] == env.now + MCX_HARD_COOLDOWN_S
-    assert env.ledger("2026-12-11")["status"] == "unusable"
+    assert env.ledger("2026-12-11") is None
 
     night2 = env.run(ist(2026, 12, 16), date(2026, 12, 15))
     assert night2[0].reason is None
-    assert env.past_params[0] == "10/12/2026"  # the 404 date is skipped, the next older one is asked
-    assert "11/12/2026" not in env.past_params
-    assert env.ledger("2026-12-10")["status"] == "stored"
+    assert env.past_params[0] == "11/12/2026"
+    assert env.ledger("2026-12-11")["status"] == "stored"
+
+
+def test_failed_envelope_date_is_asked_again_next_night(env):
+    """02-REVIEW CR-01: a failed answer is not recorded as a holiday."""
+    night1 = env.run(ist(2026, 12, 15), date(2026, 12, 14), failed_envelope)
+    assert statuses(night1)[1:] == [("2026-12-11", "blocked", "bad_envelope")]
+    assert env.ledger("2026-12-11") is None
+    env.run(ist(2026, 12, 16), date(2026, 12, 15))
+    assert env.past_params[0] == "11/12/2026"
+    assert env.ledger("2026-12-11")["status"] == "stored"
 
 
 def test_403_blocks_without_marking_the_date(env):

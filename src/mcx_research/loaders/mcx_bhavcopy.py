@@ -274,7 +274,9 @@ def parse_past_response(
 ) -> BhavSnapshot | None:
     """Parse the date-wise bhavcopy answer for one requested day.
 
-    Returns None for a valid envelope with no rows (a holiday: no data that day). Raises
+    Returns None for a valid envelope with no rows (a holiday: no data that day). An envelope
+    whose ``IsSuccess`` is present and not ``true`` raises ``bad_envelope`` (a server failure,
+    never a holiday; 02-REVIEW CR-01). Raises
     ``BhavcopyValidationError`` otherwise: ``html_instead_of_json`` and ``not_json`` say the
     server is not answering as expected, the ``PER_DATE_REASONS`` say this one day's rows cannot
     be used. Every FUTCOM row's Date (month first) must equal ``requested``, so a response for
@@ -290,6 +292,12 @@ def parse_past_response(
         obj = json.loads(body.decode("utf-8-sig"))
     except ValueError as exc:  # includes UnicodeDecodeError
         raise BhavcopyValidationError("not_json", f"the answer is not valid JSON ({exc})") from exc
+    if isinstance(obj, dict) and "IsSuccess" in obj and obj["IsSuccess"] is not True:
+        # a failed answer (error, throttling) is never a holiday: the date must stay askable
+        message = str(obj.get("Message", ""))[:200]
+        raise BhavcopyValidationError(
+            "bad_envelope", f"MCX answered IsSuccess={obj['IsSuccess']!r}: {message}"
+        )
     payload = json_data_rows(obj)
     if payload is None or not all(isinstance(r, dict) for r in payload):
         raise BhavcopyValidationError("not_json", "the answer is not a recognised envelope of rows")

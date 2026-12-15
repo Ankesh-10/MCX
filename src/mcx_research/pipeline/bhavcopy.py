@@ -49,6 +49,7 @@ from mcx_research.store.futures import (
     record_unusable,
     store_snapshot,
     stored_days,
+    unusable_attempts,
 )
 from mcx_research.store.runs import count_fetches_since
 from mcx_research.store.timeutil import utc_text
@@ -66,6 +67,7 @@ __all__ = [
     "PAGE_TIMEOUT_S",
     "PAST_URL",
     "catchup_candidates",
+    "retryable_unusable",
     "expected_session",
     "possible_gap_days",
     "run_bhavcopy",
@@ -94,6 +96,10 @@ CATCHUP_SOURCE = "mcx_bhavcopy_catchup"
 CATCHUP_WINDOW_DAYS = 30
 CATCHUP_MAX_PER_RUN = 4
 CATCHUP_RESERVE = 2  # requests kept back for a later page fetch or a manual probe
+# 02-REVIEW WR-01: an unusable answer (truncated, wrong day, odd format) may be a passing server
+# problem, so the date is asked again after a few days, a few times, before it is given up.
+UNUSABLE_RETRY_AFTER_DAYS = 3
+UNUSABLE_MAX_ATTEMPTS = 3
 PAST_URL = BHAVCOPY_PAGE_URL + "/GetDateWiseBhavCopy"
 PAST_INSTRUMENT = "FUTCOM"
 PAST_DATE_FORMAT = "%d/%m/%Y"
@@ -348,8 +354,8 @@ def catchup_candidates(
 ) -> list[date]:
     """Weekdays from ``today - window_days`` up to yesterday that have no ledger row, newest first.
 
-    ``stored`` holds ledger dates of any status (stored, no_data, unusable), so a holiday or an
-    unusable answer is never asked again. Newest first closes the gaps nearest current data.
+    ``stored`` holds the ledger dates not to ask (stored, no_data, and unusable dates that are
+    not due a retry; see ``retryable_unusable``). Newest first closes the gaps nearest current data.
     """
     days: list[date] = []
     day = today - timedelta(days=1)
@@ -359,6 +365,20 @@ def catchup_candidates(
             days.append(day)
         day -= timedelta(days=1)
     return days
+
+
+def retryable_unusable(conn, today: date) -> set[str]:
+    """Unusable dates due another attempt: fewer than UNUSABLE_MAX_ATTEMPTS so far, and the last
+    one at least UNUSABLE_RETRY_AFTER_DAYS before ``today`` (02-REVIEW WR-01)."""
+    due: set[str] = set()
+    for iso, (attempts, last) in unusable_attempts(conn).items():
+        try:
+            waited = (today - date.fromisoformat(last)).days
+        except ValueError:
+            waited = UNUSABLE_RETRY_AFTER_DAYS
+        if attempts < UNUSABLE_MAX_ATTEMPTS and waited >= UNUSABLE_RETRY_AFTER_DAYS:
+            due.add(iso)
+    return due
 
 
 def _dates_text(days: list[str]) -> str:
@@ -397,21 +417,23 @@ def _save_past_raw(ctx: RunContext, day: date, body: bytes, suffix: str) -> tupl
 
 
 def _past_fetch_failure(ctx: RunContext, day: date, fetched) -> StepResult:
-    """A failed past-date request: record the block, mark the date only for a 404 (D-03)."""
+    """A failed past-date request: record the block and never mark the date.
+
+    A 404 is treated like a 403 (02-REVIEW CR-02): MCX's 404 is a block or URL-change signal,
+    not proof that one date has no data, so the date stays askable for a later night. The body
+    of a 404 is still kept as a raw file for diagnosis.
+    """
     mcx = ctx.guards["mcx"]
     status = fetched.status
     if fetched.cooldown == "hard":
         if status == 404:
-            raw_file = raw_sha256 = None
+            raw_file = None
             if fetched.body:
                 try:
-                    raw_file, raw_sha256 = _save_past_raw(ctx, day, fetched.body, ".html.gz")
+                    raw_file, _ = _save_past_raw(ctx, day, fetched.body, ".html.gz")
                 except OSError:
-                    raw_file = raw_sha256 = None
+                    raw_file = None
             mcx.record_block("http_404")
-            record_unusable(
-                ctx.conn, day.isoformat(), reason="http_404", raw_file=raw_file, raw_sha256=raw_sha256
-            )
             return _stop(ctx, _cresult(
                 day, "blocked", "http_404", fetched.note, http_status=status, raw_file=raw_file,
             ))
@@ -436,7 +458,7 @@ def _past_fetch_failure(ctx: RunContext, day: date, fetched) -> StepResult:
     return _stop(ctx, _cresult(day, "error", reason, fetched.note, http_status=status))
 
 
-def _catchup_one(ctx: RunContext, day: date) -> tuple[StepResult, bool]:
+def _catchup_one(ctx: RunContext, day: date, today: date) -> tuple[StepResult, bool]:
     """Ask MCX for one past date once. Returns (result, keep_going)."""
     mcx = ctx.guards["mcx"]
     iso = day.isoformat()
@@ -470,7 +492,10 @@ def _catchup_one(ctx: RunContext, day: date) -> tuple[StepResult, bool]:
     except BhavcopyValidationError as exc:
         if exc.reason in PER_DATE_REASONS or exc.reason == "bad_value":
             # this date's rows cannot be used: remember it, and spend nothing more tonight
-            record_unusable(ctx.conn, iso, reason=exc.reason, raw_file=raw_file, raw_sha256=raw_sha256)
+            record_unusable(
+                ctx.conn, iso, reason=exc.reason, raw_file=raw_file, raw_sha256=raw_sha256,
+                attempted_on=today.isoformat(),
+            )
             return _cresult(
                 day, "error", exc.reason, one_line(exc.message),
                 http_status=fetched.status, raw_file=raw_file,
@@ -511,7 +536,8 @@ def run_catchup(ctx: RunContext, today: date) -> list[StepResult]:
     Call only after the page step stored a new snapshot. At most
     min(CATCHUP_MAX_PER_RUN, requests left today - CATCHUP_RESERVE) past dates are asked, each
     once, through the shared guard. A holiday answer (no rows) is remembered and the next date
-    is tried; a 404, any block, an error or an unusable answer stops the catch-up for the run.
+    is tried. Any block (403, 404, a failed envelope), an error or an unusable answer stops the
+    catch-up for the run; an unusable date is asked again later (``retryable_unusable``).
     """
     if ctx.mcx_stopped:
         return []
@@ -519,7 +545,7 @@ def run_catchup(ctx: RunContext, today: date) -> list[StepResult]:
     window_start = today - timedelta(days=CATCHUP_WINDOW_DAYS)
     known = stored_days(ctx.conn, "0000-01-01")
     stored_only = stored_days(ctx.conn, "0000-01-01", statuses={"stored"})
-    candidates = catchup_candidates(today, known)
+    candidates = catchup_candidates(today, known - retryable_unusable(ctx.conn, today))
     old_gaps = _old_gap_days(known, stored_only, window_start)
     old_note = (
         f"gaps older than {CATCHUP_WINDOW_DAYS} days are left (D-03): {_dates_text(old_gaps)}"
@@ -539,7 +565,7 @@ def run_catchup(ctx: RunContext, today: date) -> list[StepResult]:
     results: list[StepResult] = []
     for day in candidates[:budget]:
         try:
-            result, keep_going = _catchup_one(ctx, day)
+            result, keep_going = _catchup_one(ctx, day, today)
         except Exception as exc:  # a database or disk failure must not hide earlier results
             ctx.mcx_stopped = True
             result = _cresult(

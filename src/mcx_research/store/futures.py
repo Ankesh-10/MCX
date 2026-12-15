@@ -7,7 +7,7 @@ the same snapshot twice reports every contract unchanged (UPD-05).
 
 The ledger mcx_bhavcopy_days holds each trade date once. status is stored (real rows),
 no_data (the past-date answer was empty; record_no_data) or unusable (the answer failed
-validation or was a 404; record_unusable). A
+validation; record_unusable, which counts attempts so the catch-up can retry). A
 non-stored row is upgraded to stored when real rows for that date arrive; a stored row is
 never changed by a ledger write. latest_trade_date reads stored rows only, so a date that
 yielded no usable data can never make the skip rule or the possible-gap message treat it as
@@ -18,6 +18,7 @@ Research tool for personal use, not investment advice.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 
 from mcx_research.loaders.mcx_bhavcopy import BhavSnapshot
@@ -140,6 +141,13 @@ def record_no_data(
     )
 
 
+_ATTEMPTS_NOTE = re.compile(r"; attempts=(\d+); last=(\d{4}-\d{2}-\d{2})$")
+
+
+def _unusable_note(reason: str, attempts: int, attempted_on: str) -> str:
+    return f"{reason}; attempts={attempts}; last={attempted_on}"
+
+
 def record_unusable(
     conn: sqlite3.Connection,
     trade_date: str,
@@ -147,15 +155,65 @@ def record_unusable(
     reason: str,
     raw_file: str | None,
     raw_sha256: str | None,
+    attempted_on: str | None = None,
 ) -> bool:
-    """The past-date answer for this day cannot be used (reason is kept as the note): never ask again.
+    """The past-date answer for this day cannot be used; the reason is kept in the note.
 
-    raw_file and raw_sha256 may be None, as for a 404 with an empty body. A later real snapshot
-    for the day (for example the manual CSV import) upgrades the row to stored.
+    With ``attempted_on`` (an ISO date) the note also counts attempts
+    (``"<reason>; attempts=N; last=<date>"``) and a repeat call for a day that is already
+    unusable counts one more attempt and keeps the newest raw file, so the catch-up can ask
+    again a few times (02-REVIEW WR-01, ``unusable_attempts``). Without it the row is only
+    inserted, never changed. A stored or no_data day is never touched. raw_file and raw_sha256
+    may be None. A later real snapshot for the day upgrades the row to stored. Returns True when
+    a row was added or an attempt was counted.
     """
-    return _record_ledger_only(
-        conn, trade_date, status="unusable", note=reason, raw_file=raw_file, raw_sha256=raw_sha256
-    )
+    if attempted_on is None:
+        return _record_ledger_only(
+            conn, trade_date, status="unusable", note=reason, raw_file=raw_file, raw_sha256=raw_sha256
+        )
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(
+            "SELECT status, note FROM mcx_bhavcopy_days WHERE trade_date = ?", (trade_date,)
+        ).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO mcx_bhavcopy_days "
+                "(trade_date, status, source, futcom_rows, raw_file, raw_sha256, note) "
+                "VALUES (?, 'unusable', 'past_date', 0, ?, ?, ?)",
+                (trade_date, raw_file, raw_sha256, _unusable_note(reason, 1, attempted_on)),
+            )
+            changed = True
+        elif row[0] == "unusable":
+            match = _ATTEMPTS_NOTE.search(row[1] or "")
+            attempts = int(match.group(1)) + 1 if match else 2
+            conn.execute(
+                "UPDATE mcx_bhavcopy_days SET note = ?, raw_file = ?, raw_sha256 = ? "
+                "WHERE trade_date = ? AND status = 'unusable'",
+                (_unusable_note(reason, attempts, attempted_on), raw_file, raw_sha256, trade_date),
+            )
+            changed = True
+        else:
+            changed = False
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return changed
+
+
+def unusable_attempts(conn: sqlite3.Connection) -> dict[str, tuple[int, str]]:
+    """Every unusable day: trade_date -> (attempts so far, ISO date of the last attempt).
+
+    A row written without an attempt count counts as one attempt on the day it was first fetched.
+    """
+    out: dict[str, tuple[int, str]] = {}
+    for trade_date, note, first in conn.execute(
+        "SELECT trade_date, note, first_fetched_at FROM mcx_bhavcopy_days WHERE status = 'unusable'"
+    ):
+        match = _ATTEMPTS_NOTE.search(note or "")
+        out[trade_date] = (int(match.group(1)), match.group(2)) if match else (1, str(first)[:10])
+    return out
 
 
 def latest_trade_date(conn: sqlite3.Connection, *, source: str | None = None) -> str | None:
