@@ -26,4 +26,11 @@ source = "mcx"
 symbol = "NICKEL"
 enabled = false
 
-# Yahoo / FRED / news entries are added in build phase 1.
+# Official announcement feeds. This file only seeds the database watchlist: an item already in
+# the database is never changed by this file (the database wins), and nothing is ever deleted.
+[feeds.rbi_press]
+publisher = "RBI"
+url = "https://rbi.org.in/pressreleases_rss.xml"
+enabled = true
+
+# News searches and the other official feeds are added in plans 02-07 and 02-11.

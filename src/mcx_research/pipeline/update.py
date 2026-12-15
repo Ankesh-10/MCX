@@ -14,17 +14,34 @@ Research tool for personal use, not investment advice.
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
-from mcx_research import FRAMING_LINE
+from mcx_research import FRAMING_LINE, db, paths
 from mcx_research.config import load_watchlist
 from mcx_research.filelock import FileLock
+from mcx_research.loaders.guards import make_guards
 from mcx_research.paths import UPDATE_LOCK
-from mcx_research.pipeline.runlog import configure_logging, now_ist_text
+from mcx_research.pipeline.common import RunContext, StepResult
+from mcx_research.pipeline.feeds import run_feeds
+from mcx_research.pipeline.runlog import LOGGER_NAME, configure_logging, now_ist_text, one_line
+from mcx_research.store.runs import finish_run, log_fetch, start_run
+from mcx_research.store.timeutil import utc_text
+from mcx_research.store.watchlist import sync_seed
+
+__all__ = [
+    "Deps",
+    "RunContext",
+    "STEPS",
+    "StepResult",
+    "main",
+    "run_update",
+]
 
 EXIT_OK = 0
 EXIT_PARTIAL = 1
@@ -32,6 +49,139 @@ EXIT_FAILED = 2
 EXIT_LOCKED = 3
 
 STARTED_BY_CHOICES = ("cli", "scheduler", "ui")
+
+USER_AGENT = "mcx-research/0.2 (personal research tool)"
+
+
+# --------------------------------------------------------------------------- #
+# Production defaults. Every path is looked up through the `paths` module when the default
+# is CALLED, never bound at import, so the test-suite redirect (tests/conftest.py) makes an
+# accidental default run land in a temporary folder instead of data/mcx_research.db.
+# --------------------------------------------------------------------------- #
+
+
+def _default_connect():
+    return db.connect(paths.DB_PATH)
+
+
+def _default_session():
+    import requests
+
+    session = requests.Session()
+    session.headers["User-Agent"] = USER_AGENT
+    return session
+
+
+def _default_guards(clock, sleep):
+    return make_guards(paths.RATE_STATE, clock=clock, sleep=sleep)
+
+
+@dataclass
+class Deps:
+    """The outside world of one run; tests replace what they need."""
+
+    connect: Callable = _default_connect
+    session_factory: Callable = _default_session
+    guards_factory: Callable = _default_guards  # (clock, sleep) -> {"mcx", "gnews", "rss", "yahoo"}
+    load_watchlist: Callable = load_watchlist
+    clock: Callable[[], float] = time.time
+    sleep: Callable[[float], None] = time.sleep
+
+
+# Source order: mcx -> rss -> google_news (RESEARCH Pattern 5). Plans 02-10 and 02-11 insert
+# ("mcx_bhavcopy", ...) first and ("google_news", ...) last. Read at call time by run_update.
+STEPS: list[tuple[str, Callable[[RunContext], list[StepResult]]]] = [
+    ("feeds", run_feeds),
+]
+
+
+def _crash_result(name: str, exc: BaseException) -> StepResult:
+    return StepResult(
+        source=name,
+        status="error",
+        reason="step_crashed",
+        message=one_line(f"{type(exc).__name__}: {exc}"),
+    )
+
+
+def _run_status(results: list[StepResult]) -> str:
+    bad = sum(1 for r in results if r.bad)
+    if bad == 0:
+        return "ok"
+    return "failed" if bad == len(results) else "partial"
+
+
+def run_update(started_by: str = "cli", *, deps: Deps | None = None) -> int:
+    """One update: sync the watchlist, run every step isolated, log each result, close the run.
+
+    A failing source or a crashing step becomes a fetch_log row with a reason and never stops
+    the others. The run row is always closed (finish_run in finally). Returns the exit code.
+    """
+    deps = deps if deps is not None else Deps()
+    log = logging.getLogger(LOGGER_NAME)
+    conn = deps.connect()
+    session = None
+    run_id = None
+    status = "failed"
+    try:
+        run_id = start_run(conn, started_by)
+        session = deps.session_factory()
+        guards = deps.guards_factory(deps.clock, deps.sleep)
+        ctx = RunContext(
+            conn=conn, run_id=run_id, session=session, guards=guards, started_by=started_by, log=log
+        )
+        results: list[StepResult] = []
+
+        def record(result: StepResult, started_at: str, started: float) -> None:
+            if result.duration_ms is None:
+                result.duration_ms = int((time.monotonic() - started) * 1000)
+            results.append(result)
+            log_fetch(
+                conn, run_id, source=result.source, item_id=result.item_id, label=result.label,
+                started_at=started_at, duration_ms=result.duration_ms, status=result.status,
+                reason=result.reason, message=result.message, http_status=result.http_status,
+                rows_fetched=result.rows_fetched, rows_new=result.rows_new,
+                rows_changed=result.rows_changed, min_date=result.min_date,
+                max_date=result.max_date, raw_file=result.raw_file,
+            )
+
+        # D-06: the TOML seed is copied into the database before any step. A broken seed file
+        # must not stop the run: log it and carry on with what the database already holds.
+        t0, at = time.monotonic(), utc_text()
+        try:
+            added = sync_seed(conn, deps.load_watchlist())
+            log.info("watchlist seed synced (%s new item(s))", added)
+        except Exception as exc:
+            log.error("watchlist seed failed: %s", one_line(f"{type(exc).__name__}: {exc}"))
+            failed_seed = _crash_result("watchlist_seed", exc)
+            failed_seed.reason = "seed_failed"
+            record(failed_seed, at, t0)
+
+        for name, step in list(STEPS):
+            t0, at = time.monotonic(), utc_text()
+            try:
+                step_results = step(ctx)
+            except Exception as exc:
+                log.exception("step %s crashed", name)
+                step_results = [_crash_result(name, exc)]
+            for result in step_results:
+                record(result, at, t0)
+
+        status = _run_status(results)
+        log.info("run %s finished: %s (%s result(s))", run_id, status, len(results))
+    finally:
+        try:
+            if run_id is not None:
+                finish_run(conn, run_id, status)
+        finally:
+            close = getattr(session, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+            conn.close()
+    return {"ok": EXIT_OK, "partial": EXIT_PARTIAL, "failed": EXIT_FAILED}[status]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -49,12 +199,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _default_run(started_by: str) -> int:
-    """The run that main() uses when none is passed. Looked up at call time so tests can
-    replace it. Placeholder until plan 02-06 points it at the real pipeline."""
-    watchlist = load_watchlist()
-    enabled = [k for k, v in watchlist.get("instruments", {}).items() if v.get("enabled")]
-    print(f"Watchlist loaded ({len(enabled)} instruments enabled). Loaders not built yet.")
-    return EXIT_OK
+    """The run that main() uses when none is passed: the real pipeline. main() looks this
+    function up at call time, and this function looks up run_update at call time, so tests can
+    replace either."""
+    return run_update(started_by)
 
 
 def main(
