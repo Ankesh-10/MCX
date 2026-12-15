@@ -3,7 +3,7 @@
 Research tool for personal use, not investment advice.
 
 Throttled: MCX blocks bursts (RESEARCH Pitfall 1). Every MCX, Google News and official-feed
-request goes through a persistent RateGuard (state in <out-dir>/rate_state.json). MCX gets
+request goes through a persistent RateGuard (state in data/rate_state.json, shared with every runner). MCX gets
 10 s between requests, at most 12 per IST calendar day (the library warm-up counts), one
 request per attempt (no retries), and a 600 s refusal after the first 403 / 404 / HTML-for-JSON.
 
@@ -33,8 +33,9 @@ from urllib.parse import quote_plus, urlparse
 from zoneinfo import ZoneInfo
 
 from mcx_research import FRAMING_LINE
-from mcx_research.loaders.rate_guard import GuardRefused, RateGuard
-from mcx_research.paths import RAW_DIR
+from mcx_research.loaders.guards import make_guards as _make_shared_guards
+from mcx_research.loaders.rate_guard import GuardRefused
+from mcx_research.paths import RATE_STATE, RAW_DIR
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -407,15 +408,9 @@ def _real_mcx_session():
     return session
 
 
-def make_guards(out_dir: Path, clock=time.time, sleep=time.sleep) -> dict:
-    state = Path(out_dir) / "rate_state.json"
-    kw = {"clock": clock, "sleep": sleep}
-    return {
-        "mcx": RateGuard(state, "mcx", min_interval_s=10, daily_cap=12, block_cooldown_s=600, **kw),
-        "gnews": RateGuard(state, "gnews", min_interval_s=8, block_cooldown_s=600, **kw),
-        "rss": RateGuard(state, "rss", min_interval_s=3, **kw),
-        "yahoo": RateGuard(state, "yahoo", min_interval_s=2, **kw),
-    }
+def make_guards(out_dir: Path, clock=time.time, sleep=time.sleep, *, state_path=None, carry_over=None) -> dict:
+    """The shared guard set. out_dir does not decide the state path (WR-01): every runner uses data/rate_state.json."""
+    return _make_shared_guards(state_path or RATE_STATE, clock=clock, sleep=sleep, carry_over=carry_over)
 
 
 # --------------------------------------------------------------------------- sub-commands

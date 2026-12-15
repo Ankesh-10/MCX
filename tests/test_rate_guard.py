@@ -29,6 +29,7 @@ class FakeTime:
 
 def make(tmp_path, ft, name="mcx", **kw):
     kw.setdefault("min_interval_s", 10)
+    kw.setdefault("block_cooldown_s", 600)
     return RateGuard(tmp_path / "state.json", name, clock=ft.clock, sleep=ft.sleep, **kw)
 
 
@@ -142,4 +143,46 @@ def test_state_write_is_atomic(tmp_path, monkeypatch):
     src, dst = calls[0]
     assert os.path.dirname(src) == os.path.dirname(dst) == str(tmp_path)
     assert src != dst
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["state.json"]  # no temp file left
+    # no temp file left; the sidecar lock file is expected and never deleted
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["state.json", "state.json.lock"]
+
+
+def test_clock_step_back_sleeps_at_most_min_interval(tmp_path):
+    ft = FakeTime()
+    g = make(tmp_path, ft, min_interval_s=10)
+    g.acquire()
+    ft.now -= 3600  # the clock stepped back an hour
+    g.acquire()
+    assert ft.sleeps and max(ft.sleeps) <= 10
+
+
+def test_block_cooldown_is_required(tmp_path):
+    with pytest.raises(TypeError):
+        RateGuard(tmp_path / "state.json", "mcx", min_interval_s=10)
+
+
+def test_record_block_custom_cooldown(tmp_path):
+    ft = FakeTime()
+    g = make(tmp_path, ft, min_interval_s=0)
+    g.record_block("HTTP 429", cooldown_s=120)
+    ft.advance(119)
+    with pytest.raises(GuardRefused, match="HTTP 429"):
+        g.acquire()
+    ft.advance(2)
+    g.acquire()  # 120 s are over
+
+
+def test_shorter_cooldown_never_shortens_a_longer_one(tmp_path):
+    ft = FakeTime()
+    g = make(tmp_path, ft, min_interval_s=0)
+    g.record_block("HTTP 403")  # 600 s
+    until = ft.now + 600
+    g.record_block("HTTP 429", cooldown_s=120)
+    ft.advance(300)
+    with pytest.raises(GuardRefused, match="HTTP 403"):
+        g.acquire()
+    import json
+
+    state = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert state["mcx"]["blocked_until"] == until
+    assert state["mcx"]["last_block_reason"] == "HTTP 403"

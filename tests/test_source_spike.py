@@ -64,7 +64,9 @@ class Clock:
 
 
 def make_guards(ss, out_dir, clock):
-    return ss.make_guards(out_dir, clock=clock, sleep=clock.sleep)
+    return ss.make_guards(
+        out_dir, clock=clock, sleep=clock.sleep, state_path=Path(out_dir) / "rate_state.json", carry_over=False
+    )
 
 
 def spot_json(n=2):
@@ -254,3 +256,16 @@ def test_rss_url_override(ss, tmp_path):
                     guards=make_guards(ss, tmp_path / "bad", clock), clock=clock)
         assert c == 2
     assert bad.calls == []
+
+
+def test_two_out_dirs_share_the_cap(ss, tmp_path):
+    """WR-01: the state path does not depend on --out-dir, so a block in one run refuses the other."""
+    clock = Clock()
+    shared = tmp_path / "shared_state.json"
+    run_a = ss.make_guards(tmp_path / "a", clock=clock, sleep=clock.sleep, state_path=shared, carry_over=False)
+    run_b = ss.make_guards(tmp_path / "b", clock=clock, sleep=clock.sleep, state_path=shared, carry_over=False)
+    run_a["mcx"].record_block("HTTP 403")
+    from mcx_research.loaders.rate_guard import GuardRefused
+
+    with pytest.raises(GuardRefused, match="blocked"):
+        run_b["mcx"].acquire()

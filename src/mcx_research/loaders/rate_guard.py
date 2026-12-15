@@ -8,6 +8,11 @@ The daily cap counts per IST calendar day (the day rolls over at 00:00 IST, 18:3
 An unreadable state file makes the guard refuse everything: when it cannot tell how many
 requests were already made, it is safer to make none.
 
+Several processes (the nightly run, the spike runner, later the app's update button) share one
+state file. Every read-modify-write runs under an exclusive lock on the sidecar file
+"<state>.lock" (see mcx_research.filelock), so no process can overwrite another's count or block.
+A lock that cannot be obtained within lock_wait_s makes the guard refuse (fail closed).
+
 Research tool for personal use, not investment advice.
 """
 
@@ -18,9 +23,12 @@ import os
 import tempfile
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+from mcx_research.filelock import FileLock
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -52,8 +60,9 @@ class RateGuard:
         name: str,
         *,
         min_interval_s: float,
+        block_cooldown_s: float,
         daily_cap: int | None = None,
-        block_cooldown_s: float = 0.0,
+        lock_wait_s: float = 120.0,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -62,6 +71,7 @@ class RateGuard:
         self.min_interval_s = min_interval_s
         self.daily_cap = daily_cap
         self.block_cooldown_s = block_cooldown_s
+        self.lock_wait_s = lock_wait_s
         self._clock = clock
         self._sleep = sleep
 
@@ -92,11 +102,38 @@ class RateGuard:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
                 json.dump(state, fh, indent=2)
                 fh.write("\n")
-            os.replace(tmp_name, self.state_path)
+            self._replace_with_retry(tmp_name)
         except BaseException:
             if os.path.exists(tmp_name):
                 os.unlink(tmp_name)
             raise
+
+    def _replace_with_retry(self, tmp_name: str) -> None:
+        """os.replace, retried briefly: Windows refuses the swap while another process has the target open."""
+        for attempt in range(5):
+            try:
+                os.replace(tmp_name, self.state_path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
+
+    @contextmanager
+    def _locked(self):
+        """Hold the cross-process lock on the sidecar file, or refuse (fail closed)."""
+        lock = FileLock(
+            self.state_path.with_name(self.state_path.name + ".lock"), wait_s=self.lock_wait_s
+        )
+        if not lock.acquire():
+            raise GuardRefused(
+                f"rate-guard state {self.state_path} is locked by another process "
+                f"(waited {self.lock_wait_s:g} s); refusing the request"
+            )
+        try:
+            yield
+        finally:
+            lock.release()
 
     def _entry(self, state: dict) -> dict:
         entry = _fresh_entry()
@@ -112,57 +149,72 @@ class RateGuard:
         """Wait out the minimum interval, then count one request. Raises GuardRefused when not allowed.
 
         The request is counted and saved BEFORE returning, so a crash after the request
-        still counts it.
+        still counts it. The whole load-decide-sleep-save runs under the cross-process lock;
+        the sleep is at most min_interval_s, so other processes wait only that long.
         """
-        state = self._load()
-        entry = self._entry(state)
-        now = self._clock()
+        with self._locked():
+            state = self._load()
+            entry = self._entry(state)
+            now = self._clock()
 
-        if entry["blocked_until"] and entry["blocked_until"] > now:
-            left = entry["blocked_until"] - now
-            raise GuardRefused(
-                f"{self.name} is blocked ({entry['last_block_reason']}); {left:.0f} s of cooldown left"
-            )
-        if self.daily_cap is not None and self._count_today(entry, now) >= self.daily_cap:
-            raise GuardRefused(
-                f"{self.name} daily cap of {self.daily_cap} requests used up for IST date "
-                f"{_ist_date(now)}; allowed again from {self._next_midnight_text(now)}"
-            )
+            if entry["blocked_until"] and entry["blocked_until"] > now:
+                left = entry["blocked_until"] - now
+                raise GuardRefused(
+                    f"{self.name} is blocked ({entry['last_block_reason']}); {left:.0f} s of cooldown left"
+                )
+            if self.daily_cap is not None and self._count_today(entry, now) >= self.daily_cap:
+                raise GuardRefused(
+                    f"{self.name} daily cap of {self.daily_cap} requests used up for IST date "
+                    f"{_ist_date(now)}; allowed again from {self._next_midnight_text(now)}"
+                )
 
-        last = entry["last_request_at"]
-        if last is not None and self.min_interval_s > 0:
-            wait = self.min_interval_s - (now - last)
-            if wait > 0:
-                self._sleep(wait)
-                now = self._clock()
+            last = entry["last_request_at"]
+            if last is not None and self.min_interval_s > 0:
+                # A clock that stepped backwards (last > now) counts as "requested just now":
+                # the wait is then min_interval_s, never longer (WR-03).
+                elapsed = max(0.0, now - last)
+                wait = min(self.min_interval_s, self.min_interval_s - elapsed)
+                if wait > 0:
+                    self._sleep(wait)
+                    now = self._clock()
 
-        today = _ist_date(now)
-        count = self._count_today(entry, now)
-        entry["ist_date"] = today
-        entry["count"] = count + 1
-        entry["last_request_at"] = now
-        state[self.name] = entry
-        self._save(state)
+            today = _ist_date(now)
+            count = self._count_today(entry, now)
+            entry["ist_date"] = today
+            entry["count"] = count + 1
+            entry["last_request_at"] = now
+            state[self.name] = entry
+            self._save(state)
 
-    def record_block(self, reason: str) -> None:
-        """Start the block cooldown (persisted, so it holds across separate runs)."""
-        state = self._load()
-        entry = self._entry(state)
-        entry["blocked_until"] = self._clock() + self.block_cooldown_s
-        entry["last_block_reason"] = reason
-        state[self.name] = entry
-        self._save(state)
+    def record_block(self, reason: str, *, cooldown_s: float | None = None) -> None:
+        """Start a block cooldown (persisted, so it holds across separate runs).
+
+        cooldown_s None means the guard's block_cooldown_s. A shorter cooldown never shortens
+        one that is already running.
+        """
+        cooldown = self.block_cooldown_s if cooldown_s is None else cooldown_s
+        with self._locked():
+            state = self._load()
+            entry = self._entry(state)
+            until = self._clock() + cooldown
+            if until >= float(entry["blocked_until"] or 0.0):
+                entry["blocked_until"] = until
+                entry["last_block_reason"] = reason
+            state[self.name] = entry
+            self._save(state)
 
     def remaining_today(self) -> int | None:
         """Requests left on the current IST day, or None when there is no daily cap."""
         if self.daily_cap is None:
             return None
-        entry = self._entry(self._load())
+        with self._locked():
+            entry = self._entry(self._load())
         return max(0, self.daily_cap - self._count_today(entry, self._clock()))
 
     def next_allowed_at(self) -> float:
         """Epoch seconds from which a request is allowed again (now if neither blocked nor capped). Read only."""
-        entry = self._entry(self._load())
+        with self._locked():
+            entry = self._entry(self._load())
         now = self._clock()
         when = now
         if entry["blocked_until"] and entry["blocked_until"] > when:
