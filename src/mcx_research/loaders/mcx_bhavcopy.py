@@ -10,6 +10,10 @@ check, and raises ``BhavcopyValidationError`` (with a machine reason code) other
 nothing from a truncated, challenge or format-changed page can reach the database (T-02-27).
 All FUTCOM rows are kept (D-04); OPTFUT, OPTIDX and FUTIDX rows are only counted.
 
+``parse_past_response`` is the same gate for the date-wise endpoint (plan 02-12): a JSON
+envelope of rows for one requested day instead of the page. It shares the row conversion and the
+column, duplicate and row-floor checks with ``parse_page``.
+
 This module does no network access and holds no SQL: ``store/futures.py`` stores a snapshot.
 
 Research tool for personal use, not investment advice.
@@ -38,6 +42,10 @@ MIN_FUTCOM_ROWS = 50
 MAX_AGE_DAYS = 10
 
 INSTRUMENT = "FUTCOM"
+
+# Validation reasons that describe ONE date's answer (the catch-up records that date as unusable).
+# html_instead_of_json and not_json describe the server's state instead (the catch-up blocks).
+PER_DATE_REASONS = frozenset({"date_mismatch", "too_few_rows", "missing_columns", "duplicate_contract"})
 
 BHAV_DIV_RE = re.compile(
     r'<div[^>]+id=["\']bhavcopy-data["\'][^>]*>(.*?)</div>', re.DOTALL
@@ -70,7 +78,7 @@ class BhavcopyValidationError(ValueError):
 
     reason is a short machine code: no_bhavcopy_div, not_json, too_few_rows,
     missing_columns, bad_value, mixed_dates, no_page_date, date_mismatch, future_date,
-    stale_date, duplicate_contract.
+    stale_date, duplicate_contract; for a past-date answer also html_instead_of_json.
     """
 
     def __init__(self, reason: str, message: str) -> None:
@@ -150,6 +158,34 @@ def _contract_row(raw: dict, trade_date: str) -> dict:
     }
 
 
+def _check_row_floor(futcom: list[dict], total: int, min_rows: int) -> None:
+    if len(futcom) < min_rows:
+        raise BhavcopyValidationError(
+            "too_few_rows",
+            f"{len(futcom)} FUTCOM rows of {total}; at least {min_rows} expected (truncated answer?)",
+        )
+
+
+def _check_columns(futcom: list[dict]) -> None:
+    missing = sorted({c for r in futcom for c in REQUIRED_COLUMNS if c not in r})
+    if missing:
+        raise BhavcopyValidationError("missing_columns", "FUTCOM rows lack: " + ", ".join(missing))
+
+
+def _build_rows(futcom: list[dict], trade_date: str) -> list[dict]:
+    """Convert the FUTCOM rows and refuse a repeated (symbol, expiry)."""
+    rows = [_contract_row(r, trade_date) for r in futcom]
+    seen: set[tuple[str, str]] = set()
+    for row in rows:
+        key = (row["symbol"], row["expiry_date"])
+        if key in seen:
+            raise BhavcopyValidationError(
+                "duplicate_contract", f"contract {key[0]} {key[1]} appears twice"
+            )
+        seen.add(key)
+    return rows
+
+
 def parse_page(body: bytes, *, today: date) -> BhavSnapshot:
     """Parse the bhavcopy page bytes; return a snapshot only if every gate check passes.
 
@@ -163,16 +199,8 @@ def parse_page(body: bytes, *, today: date) -> BhavSnapshot:
     futcom = [r for r in payload if str(r["InstrumentName"]).strip() == INSTRUMENT]
     other_count = len(payload) - len(futcom)
 
-    if len(futcom) < MIN_FUTCOM_ROWS:
-        raise BhavcopyValidationError(
-            "too_few_rows",
-            f"{len(futcom)} FUTCOM rows of {len(payload)}; at least {MIN_FUTCOM_ROWS} expected "
-            "(truncated page?)",
-        )
-
-    missing = sorted({c for r in futcom for c in REQUIRED_COLUMNS if c not in r})
-    if missing:
-        raise BhavcopyValidationError("missing_columns", "FUTCOM rows lack: " + ", ".join(missing))
+    _check_row_floor(futcom, len(payload), MIN_FUTCOM_ROWS)
+    _check_columns(futcom)
 
     # One session date for the whole page, month first, cross-checked against hdnUCDate day first.
     date_texts = {str(r["Date"]).strip() for r in futcom}
@@ -207,15 +235,7 @@ def parse_page(body: bytes, *, today: date) -> BhavSnapshot:
             "stale_date", f"trade date {trade_date} is more than {MAX_AGE_DAYS} days before {today}"
         )
 
-    rows = [_contract_row(r, trade_date) for r in futcom]
-    seen: set[tuple[str, str]] = set()
-    for row in rows:
-        key = (row["symbol"], row["expiry_date"])
-        if key in seen:
-            raise BhavcopyValidationError(
-                "duplicate_contract", f"contract {key[0]} {key[1]} appears twice"
-            )
-        seen.add(key)
+    rows = _build_rows(futcom, trade_date)
 
     warnings: list[str] = []
     if not any(row["symbol"] == "ALUMINIUM" for row in rows):
@@ -223,6 +243,84 @@ def parse_page(body: bytes, *, today: date) -> BhavSnapshot:
     return BhavSnapshot(
         trade_date=trade_date,
         page_date_text=page_date_text,
+        rows=rows,
+        futcom_count=len(rows),
+        other_count=other_count,
+        warnings=warnings,
+    )
+
+
+def json_data_rows(obj: object) -> list | None:
+    """The row list inside an MCX JSON envelope, or None when the shape is not recognised.
+
+    Handles a bare list, {"Data": [...]} (the shape the 2026-11-30 answer had) and
+    {"Data": {"Data": [...]}}. An envelope with no rows (Data null) gives [].
+    """
+    if isinstance(obj, list):
+        return obj
+    if isinstance(obj, dict):
+        data = obj.get("Data", obj.get("data"))
+        if isinstance(data, dict):
+            data = data.get("Data", data.get("data"))
+        if isinstance(data, list):
+            return data
+        if "Data" in obj or "IsSuccess" in obj:
+            return []
+    return None
+
+
+def parse_past_response(
+    body: bytes, *, requested: date, min_rows: int = MIN_FUTCOM_ROWS
+) -> BhavSnapshot | None:
+    """Parse the date-wise bhavcopy answer for one requested day.
+
+    Returns None for a valid envelope with no rows (a holiday: no data that day). Raises
+    ``BhavcopyValidationError`` otherwise: ``html_instead_of_json`` and ``not_json`` say the
+    server is not answering as expected, the ``PER_DATE_REASONS`` say this one day's rows cannot
+    be used. Every FUTCOM row's Date (month first) must equal ``requested``, so a response for
+    another day can never be stored under this one (T-02-39). The row names are the same as the
+    page's (checked against the 2026-11-30 answer), so no field mapping is needed.
+    """
+    head = body.lstrip(b"\xef\xbb\xbf \t\r\n")[:15].lower()
+    if head.startswith((b"<!doctype", b"<html")):
+        raise BhavcopyValidationError(
+            "html_instead_of_json", "an HTML page came back where JSON was expected"
+        )
+    try:
+        obj = json.loads(body.decode("utf-8-sig"))
+    except ValueError as exc:  # includes UnicodeDecodeError
+        raise BhavcopyValidationError("not_json", f"the answer is not valid JSON ({exc})") from exc
+    payload = json_data_rows(obj)
+    if payload is None or not all(isinstance(r, dict) for r in payload):
+        raise BhavcopyValidationError("not_json", "the answer is not a recognised envelope of rows")
+    if not payload:
+        return None
+
+    if any("InstrumentName" not in r for r in payload):
+        raise BhavcopyValidationError("missing_columns", "rows without InstrumentName")
+    futcom = [r for r in payload if str(r["InstrumentName"]).strip() == INSTRUMENT]
+    other_count = len(payload) - len(futcom)
+    _check_columns(futcom)
+
+    wanted = requested.isoformat()
+    for text in sorted({str(r["Date"]).strip() for r in futcom}):
+        try:
+            got = parse_bhavcopy_date(text)
+        except ValueError:
+            got = None
+        if got != wanted:
+            raise BhavcopyValidationError(
+                "date_mismatch", f"asked for {wanted} but rows carry Date {text!r}"
+            )
+    _check_row_floor(futcom, len(payload), min_rows)
+
+    rows = _build_rows(futcom, wanted)
+    warnings: list[str] = []
+    if not any(row["symbol"] == "ALUMINIUM" for row in rows):
+        warnings.append("no ALUMINIUM row in the answer for " + wanted)
+    return BhavSnapshot(
+        trade_date=wanted,
+        page_date_text="",
         rows=rows,
         futcom_count=len(rows),
         other_count=other_count,

@@ -11,10 +11,14 @@ One StepResult per run. The order of work is fixed:
 5. one warm-up plus one page request through the shared guard and fetcher, never retried;
 6. save the raw page gzipped BEFORE parsing (D-05), then validate it with ``parse_page``;
 7. store every FUTCOM row (D-04) and log weekdays that look missed (D-02).
+8. only after a NEW snapshot was stored: the 30-day catch-up (D-02, D-03), a few past dates
+   through the date-wise endpoint, newest first, inside the MCX request budget (``run_catchup``).
+   The D-01 retry on 2026-12-15 showed that endpoint answers past dates, so it is built.
 
 A 403, a 404 or a page without the bhavcopy-data div starts the long MCX cooldown; 429, 5xx,
 a timeout or a connection error start the short one. Either way ``ctx.mcx_stopped`` is set and
-the rest of the run (the feeds) goes on.
+the rest of the run (the feeds) goes on. The catch-up follows the same etiquette and never
+asks twice for one date in a run.
 
 No SQL here: storage is in ``store/futures.py`` and ``store/runs.py``.
 
@@ -29,25 +33,43 @@ from zoneinfo import ZoneInfo
 from mcx_research import paths
 from mcx_research.loaders.guards import MCX_SOFT_COOLDOWN_S
 from mcx_research.loaders.http_fetch import fetch, is_mcx_url
-from mcx_research.loaders.mcx_bhavcopy import BhavcopyValidationError, parse_page
+from mcx_research.loaders.mcx_bhavcopy import (
+    PER_DATE_REASONS,
+    BhavcopyValidationError,
+    parse_page,
+    parse_past_response,
+)
 from mcx_research.loaders.rate_guard import GuardRefused
 from mcx_research.pipeline.common import RunContext, StepResult
 from mcx_research.pipeline.rawstore import save_gz
 from mcx_research.pipeline.runlog import one_line
-from mcx_research.store.futures import latest_trade_date, stored_days, store_snapshot
+from mcx_research.store.futures import (
+    latest_trade_date,
+    record_no_data,
+    record_unusable,
+    store_snapshot,
+    stored_days,
+)
 from mcx_research.store.runs import count_fetches_since
 from mcx_research.store.timeutil import utc_text
 from mcx_research.store.watchlist import enabled_items
 
 __all__ = [
     "BHAVCOPY_PAGE_URL",
+    "CATCHUP_MAX_PER_RUN",
+    "CATCHUP_RESERVE",
+    "CATCHUP_SOURCE",
+    "CATCHUP_WINDOW_DAYS",
     "MAX_NO_NEW_DATE_FETCHES_PER_DAY",
     "MIN_REQUESTS_LEFT",
     "PAGE_HEADERS",
     "PAGE_TIMEOUT_S",
+    "PAST_URL",
+    "catchup_candidates",
     "expected_session",
     "possible_gap_days",
     "run_bhavcopy",
+    "run_catchup",
 ]
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -65,6 +87,22 @@ PAGE_TIMEOUT_S = 120  # the page is about 7 MB (RESEARCH Pitfall 14)
 MAX_NO_NEW_DATE_FETCHES_PER_DAY = 3
 MIN_REQUESTS_LEFT = 2  # a warm-up and the page
 MAX_GAP_DAYS_SHOWN = 10
+
+# D-03 catch-up. The endpoint, parameter names and the dd/mm/yyyy format are exactly what the
+# 2026-12-15 retry used (docs/sources/mcx_bhavcopy.md, "Retry result").
+CATCHUP_SOURCE = "mcx_bhavcopy_catchup"
+CATCHUP_WINDOW_DAYS = 30
+CATCHUP_MAX_PER_RUN = 4
+CATCHUP_RESERVE = 2  # requests kept back for a later page fetch or a manual probe
+PAST_URL = BHAVCOPY_PAGE_URL + "/GetDateWiseBhavCopy"
+PAST_INSTRUMENT = "FUTCOM"
+PAST_DATE_FORMAT = "%d/%m/%Y"
+PAST_HEADERS = {
+    "Accept": "application/json, text/javascript, */*; q=0.01",
+    "X-Requested-With": "XMLHttpRequest",
+    "Referer": BHAVCOPY_PAGE_URL,
+}
+PAST_TIMEOUT_S = 60  # the answer is about 57 KB
 
 
 def expected_session(today: date) -> date:
@@ -144,8 +182,24 @@ def _failure(ctx: RunContext, fetched) -> StepResult:
 
 
 def run_bhavcopy(ctx: RunContext) -> list[StepResult]:
-    """Fetch, archive, validate and store today's bhavcopy snapshot. Exactly one StepResult."""
-    return [_run(ctx)]
+    """Fetch, archive, validate and store today's snapshot, then (after a NEW one) catch up.
+
+    The first result is the page; the catch-up results, if any, follow it. The catch-up never
+    runs when the page step skipped, failed, was blocked or showed no new date.
+    """
+    page = _run(ctx)
+    results = [page]
+    if page.status == "ok" and page.reason is None and not ctx.mcx_stopped:
+        today = datetime.fromtimestamp(ctx.clock(), IST).date()
+        try:
+            results.extend(run_catchup(ctx, today))
+        except Exception as exc:  # the page result must survive whatever the catch-up does
+            ctx.mcx_stopped = True
+            results.append(StepResult(
+                source=CATCHUP_SOURCE, status="error", reason="catchup_crashed",
+                message=one_line(f"{type(exc).__name__}: {exc}"),
+            ))
+    return results
 
 
 def _run(ctx: RunContext) -> StepResult:
@@ -282,3 +336,219 @@ def _run(ctx: RunContext) -> StepResult:
         rows_new=report.inserted, rows_changed=report.revised,
         min_date=snapshot.trade_date, max_date=snapshot.trade_date, raw_file=raw_file,
     )
+
+
+# --------------------------------------------------------------------------- #
+# D-03: the 30-day catch-up through the date-wise endpoint
+# --------------------------------------------------------------------------- #
+
+
+def catchup_candidates(
+    today: date, stored: set[str], window_days: int = CATCHUP_WINDOW_DAYS
+) -> list[date]:
+    """Weekdays from ``today - window_days`` up to yesterday that have no ledger row, newest first.
+
+    ``stored`` holds ledger dates of any status (stored, no_data, unusable), so a holiday or an
+    unusable answer is never asked again. Newest first closes the gaps nearest current data.
+    """
+    days: list[date] = []
+    day = today - timedelta(days=1)
+    first = today - timedelta(days=window_days)
+    while day >= first:
+        if day.weekday() < 5 and day.isoformat() not in stored:
+            days.append(day)
+        day -= timedelta(days=1)
+    return days
+
+
+def _dates_text(days: list[str]) -> str:
+    shown = ", ".join(days[:MAX_GAP_DAYS_SHOWN])
+    if len(days) > MAX_GAP_DAYS_SHOWN:
+        shown += f" and {len(days) - MAX_GAP_DAYS_SHOWN} more"
+    return shown
+
+
+def _old_gap_days(known: set[str], stored_only: set[str], window_start: date) -> list[str]:
+    """Weekdays between the first stored day and the window that have no ledger row."""
+    if not stored_only:
+        return []
+    day = date.fromisoformat(min(stored_only)) + timedelta(days=1)
+    gaps: list[str] = []
+    while day < window_start:
+        if day.weekday() < 5 and day.isoformat() not in known:
+            gaps.append(day.isoformat())
+        day += timedelta(days=1)
+    return gaps
+
+
+def _cresult(day: date | None, status: str, reason: str | None = None, message: str | None = None, **fields) -> StepResult:
+    return StepResult(
+        source=CATCHUP_SOURCE, status=status, reason=reason, message=message,
+        label=day.isoformat() if day else None, **fields,
+    )
+
+
+def _save_past_raw(ctx: RunContext, day: date, body: bytes, suffix: str) -> tuple[str, str]:
+    root = ctx.raw_root if ctx.raw_root is not None else paths.RAW_DIR
+    return save_gz(
+        body, root=root, stem=f"bhavcopy_past_{day.isoformat()}", suffix=suffix,
+        now=datetime.fromtimestamp(ctx.clock(), timezone.utc),
+    )
+
+
+def _past_fetch_failure(ctx: RunContext, day: date, fetched) -> StepResult:
+    """A failed past-date request: record the block, mark the date only for a 404 (D-03)."""
+    mcx = ctx.guards["mcx"]
+    status = fetched.status
+    if fetched.cooldown == "hard":
+        if status == 404:
+            raw_file = raw_sha256 = None
+            if fetched.body:
+                try:
+                    raw_file, raw_sha256 = _save_past_raw(ctx, day, fetched.body, ".html.gz")
+                except OSError:
+                    raw_file = raw_sha256 = None
+            mcx.record_block("http_404")
+            record_unusable(
+                ctx.conn, day.isoformat(), reason="http_404", raw_file=raw_file, raw_sha256=raw_sha256
+            )
+            return _stop(ctx, _cresult(
+                day, "blocked", "http_404", fetched.note, http_status=status, raw_file=raw_file,
+            ))
+        reason = f"http_{status}" if status not in (None, 200) else "html_instead_of_json"
+        mcx.record_block(reason)
+        return _stop(ctx, _cresult(day, "blocked", reason, fetched.note, http_status=status))
+    if fetched.cooldown == "soft":
+        if fetched.outcome in ("timeout", "disallowed_redirect", "too_many_redirects"):
+            reason = fetched.outcome
+        elif status is not None:
+            reason = f"http_{status}"
+        else:
+            reason = "connection_error"
+        mcx.record_block(reason, cooldown_s=MCX_SOFT_COOLDOWN_S)
+        return _stop(ctx, _cresult(day, "error", reason, fetched.note, http_status=status))
+    if fetched.outcome == "http_error" and status is not None:
+        reason = f"http_{status}"
+    elif fetched.outcome == "empty":
+        reason = "empty_body"
+    else:
+        reason = fetched.outcome or "fetch_failed"
+    return _stop(ctx, _cresult(day, "error", reason, fetched.note, http_status=status))
+
+
+def _catchup_one(ctx: RunContext, day: date) -> tuple[StepResult, bool]:
+    """Ask MCX for one past date once. Returns (result, keep_going)."""
+    mcx = ctx.guards["mcx"]
+    iso = day.isoformat()
+    try:
+        fetched = fetch(
+            ctx.mcx_session(),
+            PAST_URL,
+            params={"InstrumentName": PAST_INSTRUMENT, "fromDate": day.strftime(PAST_DATE_FORMAT)},
+            headers=PAST_HEADERS,
+            expect="json",
+            timeout=PAST_TIMEOUT_S,
+            allowed=is_mcx_url,
+            max_hops=0,
+            before_request=mcx.acquire,
+        )
+    except GuardRefused as exc:
+        return _stop(ctx, _cresult(day, "blocked", "guard_refused", one_line(exc))), False
+    if fetched.outcome != "ok":
+        return _past_fetch_failure(ctx, day, fetched), False
+
+    # raw answer first (D-05), only then parse
+    try:
+        raw_file, raw_sha256 = _save_past_raw(ctx, day, fetched.body, ".json.gz")
+    except OSError as exc:
+        return _stop(ctx, _cresult(
+            day, "error", "raw_save_failed", one_line(f"{type(exc).__name__}: {exc}"),
+            http_status=fetched.status,
+        )), False
+    try:
+        snapshot = parse_past_response(fetched.body, requested=day)
+    except BhavcopyValidationError as exc:
+        if exc.reason in PER_DATE_REASONS or exc.reason == "bad_value":
+            # this date's rows cannot be used: remember it, and spend nothing more tonight
+            record_unusable(ctx.conn, iso, reason=exc.reason, raw_file=raw_file, raw_sha256=raw_sha256)
+            return _cresult(
+                day, "error", exc.reason, one_line(exc.message),
+                http_status=fetched.status, raw_file=raw_file,
+            ), False
+        # html_instead_of_json, not_json or anything unknown: the server state is wrong
+        mcx.record_block(exc.reason)
+        return _stop(ctx, _cresult(
+            day, "blocked", exc.reason, one_line(exc.message),
+            http_status=fetched.status, raw_file=raw_file,
+        )), False
+    except Exception as exc:
+        return _stop(ctx, _cresult(
+            day, "error", "parse_error", one_line(f"{type(exc).__name__}: {exc}"),
+            http_status=fetched.status, raw_file=raw_file,
+        )), False
+
+    if snapshot is None:  # a valid empty answer: a holiday, never asked again
+        record_no_data(ctx.conn, iso, raw_file=raw_file, raw_sha256=raw_sha256)
+        return _cresult(
+            day, "ok", "no_data", "MCX answered with no rows (holiday?)",
+            http_status=fetched.status, rows_fetched=0, raw_file=raw_file,
+        ), True
+    report = store_snapshot(
+        ctx.conn, snapshot, raw_file=raw_file, raw_sha256=raw_sha256,
+        source="past_date", run_id=ctx.run_id,
+    )
+    return _cresult(
+        day, "ok", None, "; ".join(snapshot.warnings) or None,
+        http_status=fetched.status, rows_fetched=snapshot.futcom_count,
+        rows_new=report.inserted, rows_changed=report.revised,
+        min_date=iso, max_date=iso, raw_file=raw_file,
+    ), True
+
+
+def run_catchup(ctx: RunContext, today: date) -> list[StepResult]:
+    """Fill recently missed bhavcopy days, newest first, a few per run (D-03).
+
+    Call only after the page step stored a new snapshot. At most
+    min(CATCHUP_MAX_PER_RUN, requests left today - CATCHUP_RESERVE) past dates are asked, each
+    once, through the shared guard. A holiday answer (no rows) is remembered and the next date
+    is tried; a 404, any block, an error or an unusable answer stops the catch-up for the run.
+    """
+    if ctx.mcx_stopped:
+        return []
+    mcx = ctx.guards["mcx"]
+    window_start = today - timedelta(days=CATCHUP_WINDOW_DAYS)
+    known = stored_days(ctx.conn, "0000-01-01")
+    stored_only = stored_days(ctx.conn, "0000-01-01", statuses={"stored"})
+    candidates = catchup_candidates(today, known)
+    old_gaps = _old_gap_days(known, stored_only, window_start)
+    old_note = (
+        f"gaps older than {CATCHUP_WINDOW_DAYS} days are left (D-03): {_dates_text(old_gaps)}"
+        if old_gaps else None
+    )
+
+    left = mcx.remaining_today()
+    budget = CATCHUP_MAX_PER_RUN if left is None else min(CATCHUP_MAX_PER_RUN, left - CATCHUP_RESERVE)
+    if not candidates or budget <= 0:
+        if not candidates:
+            if old_note is None:
+                return []
+            return [_cresult(None, "skipped", "no_candidates", old_note)]
+        text = f"{left} MCX request(s) left today; the catch-up keeps {CATCHUP_RESERVE} in reserve"
+        return [_cresult(None, "skipped", "catchup_budget", "; ".join(p for p in (text, old_note) if p))]
+
+    results: list[StepResult] = []
+    for day in candidates[:budget]:
+        try:
+            result, keep_going = _catchup_one(ctx, day)
+        except Exception as exc:  # a database or disk failure must not hide earlier results
+            ctx.mcx_stopped = True
+            result = _cresult(
+                day, "error", "catchup_crashed", one_line(f"{type(exc).__name__}: {exc}")
+            )
+            keep_going = False
+        if old_note and not results:
+            result.message = "; ".join(p for p in (result.message, old_note) if p)
+        results.append(result)
+        if not keep_going:
+            break
+    return results

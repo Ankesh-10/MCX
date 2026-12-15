@@ -6,7 +6,8 @@ newest real value wins and each replaced value is appended to value_revisions (N
 the same snapshot twice reports every contract unchanged (UPD-05).
 
 The ledger mcx_bhavcopy_days holds each trade date once. status is stored (real rows),
-no_data (the past-date answer was empty) or unusable (the answer failed validation). A
+no_data (the past-date answer was empty; record_no_data) or unusable (the answer failed
+validation or was a 404; record_unusable). A
 non-stored row is upgraded to stored when real rows for that date arrive; a stored row is
 never changed by a ledger write. latest_trade_date reads stored rows only, so a date that
 yielded no usable data can never make the skip rule or the possible-gap message treat it as
@@ -98,6 +99,63 @@ def store_snapshot(
         conn.execute("ROLLBACK")
         raise
     return report
+
+
+def _record_ledger_only(
+    conn: sqlite3.Connection,
+    trade_date: str,
+    *,
+    status: str,
+    note: str,
+    raw_file: str | None,
+    raw_sha256: str | None,
+) -> bool:
+    """Insert a past_date ledger row for a day that yielded no contract rows.
+
+    ON CONFLICT DO NOTHING: an existing row of any status is left alone, so a stored day is
+    never downgraded. Returns True only when a row was added.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        cur = conn.execute(
+            "INSERT INTO mcx_bhavcopy_days "
+            "(trade_date, status, source, futcom_rows, raw_file, raw_sha256, note) "
+            "VALUES (?, ?, 'past_date', 0, ?, ?, ?) ON CONFLICT(trade_date) DO NOTHING",
+            (trade_date, status, raw_file, raw_sha256, note),
+        )
+        added = cur.rowcount == 1
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return added
+
+
+def record_no_data(
+    conn: sqlite3.Connection, trade_date: str, *, raw_file: str | None, raw_sha256: str | None
+) -> bool:
+    """The past-date answer for this day was a valid but empty list (a holiday): never ask again."""
+    return _record_ledger_only(
+        conn, trade_date, status="no_data", note="empty answer", raw_file=raw_file, raw_sha256=raw_sha256
+    )
+
+
+def record_unusable(
+    conn: sqlite3.Connection,
+    trade_date: str,
+    *,
+    reason: str,
+    raw_file: str | None,
+    raw_sha256: str | None,
+) -> bool:
+    """The past-date answer for this day cannot be used (reason is kept as the note): never ask again.
+
+    raw_file and raw_sha256 may be None, as for a 404 with an empty body. A later real snapshot
+    for the day (for example the manual CSV import) upgrades the row to stored.
+    """
+    return _record_ledger_only(
+        conn, trade_date, status="unusable", note=reason, raw_file=raw_file, raw_sha256=raw_sha256
+    )
 
 
 def latest_trade_date(conn: sqlite3.Connection, *, source: str | None = None) -> str | None:

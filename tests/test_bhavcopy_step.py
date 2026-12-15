@@ -4,6 +4,9 @@ The MCX session is a fake that serves tests/fixtures/mcx_bhavcopy/page_trimmed.h
 error) and counts its GETs; the guard state, the raw archive and the database live in tmp_path;
 time is a fake clock, so "08:00 IST on Saturday 2026-12-12" is a plain argument.
 
+The 30-day catch-up that follows a new snapshot (plan 02-12) is switched off here, so these
+tests keep measuring the page step alone; it has its own tests in tests/test_bhavcopy_catchup.py.
+
 Research tool for personal use, not investment advice.
 """
 
@@ -159,6 +162,12 @@ class Env:
             max_date=result.max_date, raw_file=result.raw_file,
         )
         return result
+
+
+@pytest.fixture(autouse=True)
+def no_catchup(monkeypatch):
+    """The page step alone: no past-date requests after a new snapshot (see tests/test_bhavcopy_catchup.py)."""
+    monkeypatch.setattr(step, "run_catchup", lambda ctx, today: [])
 
 
 @pytest.fixture

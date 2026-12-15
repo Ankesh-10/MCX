@@ -1,0 +1,713 @@
+"""The past-date bhavcopy parser, the no-data and unusable ledger rows, and the 30-day catch-up (plan 02-12).
+
+Offline. The D-02 gate was met (docs/sources/mcx_bhavcopy.md: "Past-date bhavcopy: works"), so the
+catch-up exists. The parser tests read tests/fixtures/mcx_bhavcopy/past_date.json (17 rows cut from
+the 2026-11-30 answer). That is below the 50-row floor on purpose, so the step-level tests pad the
+fixture with synthetic FUTCOM rows (``past_body``) and re-date it for whichever day was asked. The
+MCX session is a fake that serves the page or a past-date answer and counts requests; the database,
+guard state and raw archive live in tmp_path; time is a fake clock.
+
+Research tool for personal use, not investment advice.
+"""
+
+import json
+import logging
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from mcx_research.loaders.guards import MCX_HARD_COOLDOWN_S, MCX_SOFT_COOLDOWN_S, make_guards
+from mcx_research.loaders.mcx_bhavcopy import (
+    MIN_FUTCOM_ROWS,
+    PER_DATE_REASONS,
+    BhavcopyValidationError,
+    json_data_rows,
+    parse_past_response,
+)
+from mcx_research.pipeline import bhavcopy as step
+from mcx_research.pipeline.bhavcopy import (
+    BHAVCOPY_PAGE_URL,
+    CATCHUP_MAX_PER_RUN,
+    CATCHUP_WINDOW_DAYS,
+    PAST_URL,
+    catchup_candidates,
+    run_bhavcopy,
+    run_catchup,
+)
+from mcx_research.pipeline.common import RunContext
+from mcx_research.store.futures import (
+    latest_trade_date,
+    record_no_data,
+    record_unusable,
+    store_snapshot,
+    stored_days,
+)
+from mcx_research.store.runs import log_fetch, start_run
+from mcx_research.store.timeutil import utc_text
+from mcx_research.store.watchlist import sync_seed
+
+IST = ZoneInfo("Asia/Kolkata")
+FIXTURES = Path(__file__).parent / "fixtures" / "mcx_bhavcopy"
+PAST_FIXTURE = (FIXTURES / "past_date.json").read_bytes()
+PAGE = (FIXTURES / "page_trimmed.html").read_bytes()
+D01_DATE = date(2026, 11, 30)  # the date the 2026-12-15 retry asked for (fixtures README entry)
+JSON_TYPE = "application/json; charset=utf-8"
+WATCHLIST = {"instruments": {"mcx_aluminium": {"source": "mcx", "symbol": "ALUMINIUM", "enabled": True}}}
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+
+
+def ist(year, month, day, hour=8, minute=0) -> datetime:
+    return datetime(year, month, day, hour, minute, tzinfo=IST)
+
+
+def past_body(day: date, *, pad: int = 40) -> bytes:
+    """The fixture's envelope, re-dated to ``day`` and padded to clear the 50-row floor."""
+    envelope = json.loads(PAST_FIXTURE)
+    text, display = day.strftime("%m/%d/%Y"), day.strftime("%d %b %Y")
+    rows = [{**r, "Date": text, "DateDisplay": display} for r in envelope["Data"]]
+    template = rows[0]
+    rows += [{**template, "Symbol": f"TST{i:03d}".ljust(13)} for i in range(pad)]
+    envelope["Data"] = rows
+    return json.dumps(envelope).encode()
+
+
+def empty_envelope() -> bytes:
+    return json.dumps(
+        {"IsSuccess": True, "Message": "Request was successful", "Data": [], "Metadata": None}
+    ).encode()
+
+
+def page_for(day: date) -> bytes:
+    """The trimmed page fixture re-dated: row Date month first, hdnUCDate day first."""
+    return PAGE.replace(b"11/12/2026", day.strftime("%d/%m/%Y").encode()).replace(
+        b"12/11/2026", day.strftime("%m/%d/%Y").encode()
+    )
+
+
+class FakeResponse:
+    def __init__(self, status=200, body=b"", ctype="text/html"):
+        self.status_code = status
+        self.content = body
+        self.headers = {"content-type": ctype}
+        self.url = ""
+
+
+# answers to a past-date request: each takes the requested day
+def ok(day):
+    return FakeResponse(200, past_body(day), JSON_TYPE)
+
+
+def empty(day):
+    return FakeResponse(200, empty_envelope(), JSON_TYPE)
+
+
+def wrong_day(day):
+    return FakeResponse(200, past_body(day - timedelta(days=1)), JSON_TYPE)
+
+
+def too_short(day):
+    return FakeResponse(200, past_body(day, pad=0), JSON_TYPE)
+
+
+def code(status, body=b"", ctype="text/html"):
+    return lambda day: FakeResponse(status, body, ctype)
+
+
+def html_200(day):
+    return FakeResponse(200, b"<!DOCTYPE html><html><body>challenge</body></html>", "text/html")
+
+
+def not_json_200(day):
+    return FakeResponse(200, b"this is not json at all", "text/plain")
+
+
+class FakeSession:
+    """Serves the page (one queued answer) and past-date answers (queued callables, then ok)."""
+
+    def __init__(self, env):
+        self.env = env
+
+    def get(self, url, params=None, headers=None, timeout=None, allow_redirects=True):
+        self.env.requests.append((url, dict(params) if params else None))
+        if url == BHAVCOPY_PAGE_URL:
+            return self.env.page_answers.pop(0)
+        assert url == PAST_URL, url
+        day = datetime.strptime(params["fromDate"], "%d/%m/%Y").date()
+        item = self.env.past_answers.pop(0) if self.env.past_answers else ok
+        if isinstance(item, Exception):
+            raise item
+        return item(day)
+
+    def close(self):
+        pass
+
+
+class Env:
+    def __init__(self, tmp_path, conn):
+        self.tmp_path = tmp_path
+        self.conn = conn
+        self.now = ist(2026, 12, 15).timestamp()
+        self.clock = lambda: self.now
+        self.guards = make_guards(
+            tmp_path / "rate_state.json", clock=self.clock, sleep=lambda s: None, carry_over=False
+        )
+        self.raw_root = tmp_path / "raw"
+        self.requests: list[tuple[str, dict | None]] = []
+        self.page_answers: list = []
+        self.past_answers: list = []
+        self.ctx: RunContext | None = None
+
+    @property
+    def past_params(self) -> list[str]:
+        """The fromDate values sent, in order (dd/mm/yyyy)."""
+        return [p["fromDate"] for url, p in self.requests if url == PAST_URL]
+
+    @property
+    def page_gets(self) -> int:
+        return sum(1 for url, _ in self.requests if url == BHAVCOPY_PAGE_URL)
+
+    def mcx_state(self) -> dict:
+        return json.loads((self.tmp_path / "rate_state.json").read_text(encoding="utf-8"))["mcx"]
+
+    def make_ctx(self) -> RunContext:
+        self.ctx = RunContext(
+            conn=self.conn,
+            run_id=start_run(self.conn, "cli"),
+            session=None,
+            guards=self.guards,
+            started_by="cli",
+            log=logging.getLogger("test"),
+            clock=self.clock,
+            raw_root=self.raw_root,
+            mcx_session_factory=lambda: FakeSession(self),
+        )
+        return self.ctx
+
+    def run(self, moment: datetime, page_day: date | None, *past, page_answer=None):
+        """One bhavcopy step run (page, then the catch-up); every result is logged to fetch_log."""
+        self.now = moment.timestamp()
+        self.requests.clear()
+        if page_answer is None and page_day is not None:
+            page_answer = FakeResponse(200, page_for(page_day))
+        self.page_answers = [] if page_answer is None else [page_answer]
+        self.past_answers = list(past)
+        ctx = self.make_ctx()
+        results = run_bhavcopy(ctx)
+        for r in results:
+            log_fetch(
+                self.conn, ctx.run_id, source=r.source, label=r.label, started_at=utc_text(moment),
+                status=r.status, reason=r.reason, message=r.message, http_status=r.http_status,
+                rows_fetched=r.rows_fetched, rows_new=r.rows_new, rows_changed=r.rows_changed,
+                min_date=r.min_date, max_date=r.max_date, raw_file=r.raw_file,
+            )
+        return results
+
+    def ledger(self, day: str):
+        row = self.conn.execute(
+            "SELECT status, source, note, futcom_rows, raw_file FROM mcx_bhavcopy_days WHERE trade_date = ?",
+            (day,),
+        ).fetchone()
+        return None if row is None else dict(row)
+
+
+@pytest.fixture
+def env(tmp_path, tmp_db):
+    sync_seed(tmp_db, WATCHLIST)
+    return Env(tmp_path, tmp_db)
+
+
+def count(conn, table: str) -> int:
+    return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+
+def statuses(results):
+    return [(r.label, r.status, r.reason) for r in results]
+
+
+# --------------------------------------------------------------------------- #
+# Task 1: the parser
+# --------------------------------------------------------------------------- #
+
+
+def test_json_data_rows_envelopes():
+    assert json_data_rows([{"a": 1}]) == [{"a": 1}]
+    assert json_data_rows({"Data": [{"a": 1}]}) == [{"a": 1}]
+    assert json_data_rows({"Data": {"Data": [{"a": 1}]}}) == [{"a": 1}]
+    assert json_data_rows({"IsSuccess": True, "Data": None}) == []
+    assert json_data_rows({"something": "else"}) is None
+    assert json_data_rows("text") is None
+
+
+def test_parse_past_fixture():
+    """The raw fixture is below the 50-row floor, so ask for a lower floor to read its rows."""
+    snap = parse_past_response(PAST_FIXTURE, requested=D01_DATE, min_rows=10)
+    assert snap.trade_date == "2026-11-30"
+    assert snap.futcom_count == len(snap.rows) == 17 and snap.other_count == 0
+    assert all(r["instrument_name"] == "FUTCOM" and r["trade_date"] == "2026-11-30" for r in snap.rows)
+    assert all(r["symbol"] == r["symbol"].strip() for r in snap.rows)  # padding gone, raw kept
+    assert any(r["raw_symbol"] != r["symbol"] for r in snap.rows)
+    alu = [r for r in snap.rows if r["symbol"] == "ALUMINIUM"]
+    assert len(alu) == 7
+    assert sorted(r["expiry_date"] for r in alu) == [  # the expiring contract plus the six later ones
+        "2026-11-30", "2026-12-31", "2027-01-29", "2027-02-26", "2027-03-31", "2027-06-30", "2027-09-30",
+    ]
+
+
+def test_parse_past_fixture_below_floor_by_default():
+    with pytest.raises(BhavcopyValidationError) as exc:
+        parse_past_response(PAST_FIXTURE, requested=D01_DATE)
+    assert exc.value.reason == "too_few_rows"
+    snap = parse_past_response(past_body(D01_DATE), requested=D01_DATE)  # padded: clears 50
+    assert snap.futcom_count >= MIN_FUTCOM_ROWS
+
+
+@pytest.mark.parametrize(
+    "body",
+    [empty_envelope(), b'{"IsSuccess": true, "Message": "none", "Data": null, "Metadata": null}', b'{"Data": []}'],
+)
+def test_parse_past_empty_is_no_data(body):
+    assert parse_past_response(body, requested=D01_DATE) is None
+
+
+def test_parse_past_wrong_date_refused():
+    with pytest.raises(BhavcopyValidationError) as exc:
+        parse_past_response(past_body(D01_DATE), requested=date(2026, 12, 1))
+    assert exc.value.reason == "date_mismatch"
+    # the same refusal for a short body: the date is checked before the row floor
+    with pytest.raises(BhavcopyValidationError) as exc:
+        parse_past_response(PAST_FIXTURE, requested=date(2026, 12, 1))
+    assert exc.value.reason == "date_mismatch"
+    # one stray row of another day is refused too
+    envelope = json.loads(past_body(D01_DATE))
+    envelope["Data"][3]["Date"] = "12/01/2026"
+    with pytest.raises(BhavcopyValidationError) as exc:
+        parse_past_response(json.dumps(envelope).encode(), requested=D01_DATE)
+    assert exc.value.reason == "date_mismatch"
+    # an unreadable Date cannot be this day either
+    envelope["Data"][3]["Date"] = "yesterday"
+    with pytest.raises(BhavcopyValidationError) as exc:
+        parse_past_response(json.dumps(envelope).encode(), requested=D01_DATE)
+    assert exc.value.reason == "date_mismatch"
+
+
+def test_parse_past_per_date_reasons_exact():
+    assert PER_DATE_REASONS == {"date_mismatch", "too_few_rows", "missing_columns", "duplicate_contract"}
+    assert "html_instead_of_json" not in PER_DATE_REASONS and "not_json" not in PER_DATE_REASONS
+
+
+def test_parse_past_html_and_not_json_refused():
+    for body, reason in [
+        (b"<!DOCTYPE html><html><body>Access denied</body></html>", "html_instead_of_json"),
+        (b"  \r\n<html lang='en'></html>", "html_instead_of_json"),
+        (b"plain words", "not_json"),
+        (b"\xff\xfe\x00 not utf-8", "not_json"),
+        (b'{"unexpected": "shape"}', "not_json"),
+        (b'{"Data": [1, 2, 3]}', "not_json"),
+    ]:
+        with pytest.raises(BhavcopyValidationError) as exc:
+            parse_past_response(body, requested=D01_DATE)
+        assert exc.value.reason == reason, body
+
+
+def test_parse_past_missing_columns_and_duplicates():
+    envelope = json.loads(past_body(D01_DATE))
+    del envelope["Data"][2]["Close"]
+    with pytest.raises(BhavcopyValidationError) as exc:
+        parse_past_response(json.dumps(envelope).encode(), requested=D01_DATE)
+    assert exc.value.reason == "missing_columns"
+
+    envelope = json.loads(past_body(D01_DATE))
+    envelope["Data"].append(dict(envelope["Data"][0]))
+    with pytest.raises(BhavcopyValidationError) as exc:
+        parse_past_response(json.dumps(envelope).encode(), requested=D01_DATE)
+    assert exc.value.reason == "duplicate_contract"
+
+
+def test_parse_past_utf8_bom_and_other_instruments():
+    envelope = json.loads(past_body(D01_DATE))
+    envelope["Data"].append({**envelope["Data"][0], "InstrumentName": "OPTFUT", "Symbol": "OPT"})
+    snap = parse_past_response(b"\xef\xbb\xbf" + json.dumps(envelope).encode(), requested=D01_DATE)
+    assert snap.other_count == 1 and all(r["symbol"] != "OPT" for r in snap.rows)
+
+
+# --------------------------------------------------------------------------- #
+# Task 1: the ledger rows
+# --------------------------------------------------------------------------- #
+
+
+def test_record_no_data(tmp_db):
+    assert record_no_data(tmp_db, "2026-11-27", raw_file="mcx_bhavcopy/2026-12/x.json.gz", raw_sha256="a" * 64)
+    assert not record_no_data(tmp_db, "2026-11-27", raw_file=None, raw_sha256=None)
+    row = tmp_db.execute("SELECT * FROM mcx_bhavcopy_days WHERE trade_date = '2026-11-27'").fetchone()
+    assert (row["status"], row["source"], row["futcom_rows"], row["note"]) == ("no_data", "past_date", 0, "empty answer")
+    assert row["raw_file"] == "mcx_bhavcopy/2026-12/x.json.gz" and row["raw_sha256"] == "a" * 64
+    assert "2026-11-27" in stored_days(tmp_db, "2026-11-01")
+    assert latest_trade_date(tmp_db) is None  # no_data never counts as captured
+
+
+def test_record_unusable(tmp_db):
+    assert record_unusable(tmp_db, "2026-11-26", reason="date_mismatch", raw_file="r.json.gz", raw_sha256="b" * 64)
+    row = tmp_db.execute("SELECT * FROM mcx_bhavcopy_days WHERE trade_date = '2026-11-26'").fetchone()
+    assert (row["status"], row["source"], row["note"], row["futcom_rows"]) == (
+        "unusable", "past_date", "date_mismatch", 0,
+    )
+    assert "2026-11-26" in stored_days(tmp_db, "2026-11-01")
+    assert latest_trade_date(tmp_db) is None
+    # a 404 with an empty body has no raw file
+    assert record_unusable(tmp_db, "2026-11-25", reason="http_404", raw_file=None, raw_sha256=None)
+    row = tmp_db.execute("SELECT * FROM mcx_bhavcopy_days WHERE trade_date = '2026-11-25'").fetchone()
+    assert (row["status"], row["note"], row["raw_file"], row["raw_sha256"]) == ("unusable", "http_404", None, None)
+    # a second call (either kind) changes nothing
+    assert not record_unusable(tmp_db, "2026-11-26", reason="other", raw_file=None, raw_sha256=None)
+    assert not record_no_data(tmp_db, "2026-11-26", raw_file=None, raw_sha256=None)
+    assert tmp_db.execute("SELECT note FROM mcx_bhavcopy_days WHERE trade_date = '2026-11-26'").fetchone()[0] == "date_mismatch"
+
+
+def test_stored_day_is_never_downgraded_and_real_rows_upgrade(tmp_db):
+    snap = parse_past_response(past_body(D01_DATE), requested=D01_DATE)
+    store_snapshot(tmp_db, snap, raw_file="r1", raw_sha256="c" * 64, source="past_date")
+    assert not record_unusable(tmp_db, "2026-11-30", reason="date_mismatch", raw_file=None, raw_sha256=None)
+    assert not record_no_data(tmp_db, "2026-11-30", raw_file=None, raw_sha256=None)
+    assert tmp_db.execute("SELECT status, source FROM mcx_bhavcopy_days").fetchone()[:] == ("stored", "past_date")
+
+    # an unusable day is upgraded by a later real snapshot (plan 02-09 ledger rule)
+    other = parse_past_response(past_body(date(2026, 11, 27)), requested=date(2026, 11, 27))
+    assert record_unusable(tmp_db, "2026-11-27", reason="http_404", raw_file=None, raw_sha256=None)
+    store_snapshot(tmp_db, other, raw_file="r2", raw_sha256="d" * 64, source="past_date")
+    row = tmp_db.execute("SELECT status, note FROM mcx_bhavcopy_days WHERE trade_date = '2026-11-27'").fetchone()
+    assert (row["status"], row["note"]) == ("stored", "was unusable: http_404")
+
+
+# --------------------------------------------------------------------------- #
+# Task 2: candidates and budget
+# --------------------------------------------------------------------------- #
+
+
+def test_candidates_newest_first():
+    today = date(2026, 12, 15)
+    days = catchup_candidates(today, {"2026-12-11", "2026-12-14"})
+    assert [d.isoformat() for d in days[:4]] == ["2026-12-10", "2026-12-09", "2026-12-08", "2026-12-07"]
+    assert days == sorted(days, reverse=True)
+    assert all(d.weekday() < 5 and d < today for d in days)
+    assert days[-1] == date(2026, 11, 16)  # 2026-11-15 is a Sunday: the window starts there
+    assert date(2026, 12, 11) not in days and date(2026, 12, 14) not in days
+    # the window's first day counts when it is a weekday
+    assert date(2026, 11, 16) in catchup_candidates(date(2026, 12, 16), set())
+    assert len(catchup_candidates(today, set())) == 21
+
+
+@pytest.mark.parametrize(("left", "expected"), [(12, 4), (7, 4), (6, 4), (5, 3), (4, 2), (3, 1), (2, 0), (1, 0), (0, 0)])
+def test_budget(env, left, expected):
+    for _ in range(12 - left):
+        env.guards["mcx"].acquire()
+    env.now = ist(2026, 12, 15).timestamp()
+    env.requests.clear()
+    env.past_answers = []
+    results = run_catchup(env.make_ctx(), date(2026, 12, 15))
+    assert len(env.past_params) == expected
+    assert len(env.past_params) <= CATCHUP_MAX_PER_RUN
+    if expected == 0:
+        assert [(r.status, r.reason) for r in results] == [("skipped", "catchup_budget")]
+        assert not results[0].bad
+        assert env.mcx_state()["count"] == 12 - left  # nothing was sent
+    else:
+        assert len(results) == expected
+        assert env.mcx_state()["count"] == 12 - left + expected
+
+
+def test_budget_request_spacing_goes_through_guard(env):
+    run_catchup(env.make_ctx(), date(2026, 12, 15))
+    assert env.mcx_state()["count"] == 4  # four past requests, each counted by the shared guard
+
+
+# --------------------------------------------------------------------------- #
+# Task 2: when the catch-up runs at all
+# --------------------------------------------------------------------------- #
+
+
+def test_skipped_page_step_runs_no_catchup(env):
+    # a snapshot for the expected session is stored (Monday 12-14), so the page step skips
+    snap = parse_past_response(past_body(date(2026, 12, 14)), requested=date(2026, 12, 14))
+    store_snapshot(env.conn, snap, raw_file=None, raw_sha256=None)
+    results = env.run(ist(2026, 12, 15), None)
+    assert [(r.source, r.status, r.reason) for r in results] == [("mcx_bhavcopy", "skipped", "snapshot_stored")]
+    assert env.requests == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        (FakeResponse(403), "http_403"),
+        (FakeResponse(503), "http_503"),
+        (FakeResponse(200, b"<html>Just a moment</html>"), "no_bhavcopy_div"),
+    ],
+)
+def test_failed_or_blocked_page_runs_no_catchup(env, answer, reason):
+    results = env.run(ist(2026, 12, 15), None, page_answer=answer)
+    assert len(results) == 1 and results[0].reason == reason and results[0].bad
+    assert env.past_params == [] and env.page_gets == 1
+
+
+def test_no_new_date_runs_no_catchup(env):
+    # first night stores 12-11; the page then keeps showing 12-11 on a later night
+    results = env.run(ist(2026, 12, 15), date(2026, 12, 11))
+    assert results[0].reason is None and len(results) == 1 + len(env.past_params)
+    # the next day the page still shows 12-11: no new date, so no catch-up
+    results = env.run(ist(2026, 12, 16), date(2026, 12, 11))
+    assert [(r.source, r.reason) for r in results] == [("mcx_bhavcopy", "no_new_date")]
+    assert env.past_params == []
+
+
+def test_catchup_not_run_when_mcx_stopped(env):
+    ctx = env.make_ctx()
+    ctx.mcx_stopped = True
+    assert run_catchup(ctx, date(2026, 12, 15)) == []
+    assert env.requests == []
+
+
+# --------------------------------------------------------------------------- #
+# Task 2: what a past answer does
+# --------------------------------------------------------------------------- #
+
+
+def test_stores_past_day_and_no_data(env):
+    results = env.run(ist(2026, 12, 15), date(2026, 12, 14), ok, empty, ok, ok)
+    assert statuses(results) == [
+        (None, "ok", None),
+        ("2026-12-11", "ok", None),
+        ("2026-12-10", "ok", "no_data"),
+        ("2026-12-09", "ok", None),
+        ("2026-12-08", "ok", None),
+    ]
+    assert env.past_params == ["11/12/2026", "10/12/2026", "09/12/2026", "08/12/2026"]  # dd/mm/yyyy
+    assert all(r.source == "mcx_bhavcopy_catchup" for r in results[1:])
+    stored = env.ledger("2026-12-11")
+    assert (stored["status"], stored["source"], stored["futcom_rows"]) == ("stored", "past_date", 57)
+    assert env.ledger("2026-12-10")["status"] == "no_data"
+    assert env.ledger("2026-12-14")["source"] == "page"
+    assert results[1].rows_new == 57 and results[1].min_date == results[1].max_date == "2026-12-11"
+    assert count(env.conn, "mcx_futures_contracts") == 74 + 3 * 57
+    assert not any(r.bad for r in results)
+
+    # the no_data date is no candidate the next night; the stored ones neither
+    known = stored_days(env.conn, "2026-11-01")
+    assert {"2026-12-10", "2026-12-11", "2026-12-09", "2026-12-08"} <= known
+    assert date(2026, 12, 10) not in catchup_candidates(date(2026, 12, 16), known)
+
+
+def test_non_data_answers_do_not_block_older_gaps(env):
+    # night 1: the newest candidate (12-11) is a holiday, the next (12-10) answers another day's rows
+    night1 = env.run(ist(2026, 12, 15), date(2026, 12, 14), empty, wrong_day)
+    assert statuses(night1)[1:] == [("2026-12-11", "ok", "no_data"), ("2026-12-10", "error", "date_mismatch")]
+    assert len(env.past_params) == 2  # exactly two past requests: unusable stops the catch-up
+    assert env.ledger("2026-12-11")["status"] == "no_data"
+    unusable = env.ledger("2026-12-10")
+    assert (unusable["status"], unusable["note"], unusable["futcom_rows"]) == ("unusable", "date_mismatch", 0)
+    assert unusable["raw_file"] and (env.raw_root / unusable["raw_file"]).is_file()
+    assert night1[2].bad and not env.ctx.mcx_stopped  # a bad answer, but no MCX block
+    assert env.mcx_state().get("blocked_until", 0) in (0, None)
+
+    # night 2: neither date is asked again; the first request goes to 12-09 and is stored
+    night2 = env.run(ist(2026, 12, 16), date(2026, 12, 15))
+    assert night2[0].reason is None
+    assert env.past_params[0] == "09/12/2026"
+    assert "11/12/2026" not in env.past_params and "10/12/2026" not in env.past_params
+    assert env.ledger("2026-12-09")["status"] == "stored"
+
+
+def test_too_few_rows_is_unusable_too(env):
+    results = env.run(ist(2026, 12, 15), date(2026, 12, 14), too_short)
+    assert statuses(results)[1:] == [("2026-12-11", "error", "too_few_rows")]
+    assert env.ledger("2026-12-11")["note"] == "too_few_rows"
+    assert len(env.past_params) == 1
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason", "cooldown"),
+    [
+        (html_200, "html_instead_of_json", MCX_HARD_COOLDOWN_S),
+        (not_json_200, "not_json", MCX_HARD_COOLDOWN_S),
+        (code(429), "http_429", MCX_SOFT_COOLDOWN_S),
+        (code(503), "http_503", MCX_SOFT_COOLDOWN_S),
+        (code(403), "http_403", MCX_HARD_COOLDOWN_S),
+        (TimeoutError("read timed out"), "timeout", MCX_SOFT_COOLDOWN_S),
+        (ConnectionError("connection reset"), "connection_error", MCX_SOFT_COOLDOWN_S),
+    ],
+)
+def test_server_state_answers_write_no_ledger_row(env, answer, reason, cooldown):
+    results = env.run(ist(2026, 12, 15), date(2026, 12, 14), answer)
+    past = results[1:]
+    assert len(past) == 1 and past[0].reason == reason and past[0].bad
+    assert env.past_params == ["11/12/2026"]  # one request, no retry, no second date
+    assert env.ledger("2026-12-11") is None  # nothing written for the date
+    assert env.mcx_state()["blocked_until"] == env.now + cooldown
+    assert env.ctx.mcx_stopped
+
+    # the same night (cooldown running) nothing is asked; next night the same date is first again
+    again = env.run(ist(2026, 12, 15, 9, 0), date(2026, 12, 14))
+    assert env.past_params == []
+    assert [(r.source, r.status) for r in again] == [("mcx_bhavcopy", "skipped")]
+    env.run(ist(2026, 12, 16), date(2026, 12, 15))
+    assert env.past_params[0] == "11/12/2026"
+
+
+def test_block_stops_catchup(env):
+    # the second past request answers 404
+    results = env.run(ist(2026, 12, 15), date(2026, 12, 14), ok, code(404, b"<html>Not Found</html>"))
+    assert statuses(results)[1:] == [("2026-12-11", "ok", None), ("2026-12-10", "blocked", "http_404")]
+    assert env.past_params == ["11/12/2026", "10/12/2026"]  # no third request
+    assert env.mcx_state()["blocked_until"] == env.now + MCX_HARD_COOLDOWN_S
+    row = env.ledger("2026-12-10")
+    assert (row["status"], row["note"], row["source"]) == ("unusable", "http_404", "past_date")
+    assert row["raw_file"] and (env.raw_root / row["raw_file"]).is_file()
+    assert env.ctx.mcx_stopped
+
+
+def test_404_with_empty_body_has_no_raw_file(env):
+    env.run(ist(2026, 12, 15), date(2026, 12, 14), code(404))
+    row = env.ledger("2026-12-11")
+    assert (row["status"], row["note"], row["raw_file"]) == ("unusable", "http_404", None)
+
+
+def test_404_date_does_not_hold_older_gaps(env):
+    night1 = env.run(ist(2026, 12, 15), date(2026, 12, 14), code(404, b"<html>nf</html>"))
+    assert statuses(night1)[1:] == [("2026-12-11", "blocked", "http_404")]
+    assert env.past_params == ["11/12/2026"]
+    assert env.mcx_state()["blocked_until"] == env.now + MCX_HARD_COOLDOWN_S
+    assert env.ledger("2026-12-11")["status"] == "unusable"
+
+    night2 = env.run(ist(2026, 12, 16), date(2026, 12, 15))
+    assert night2[0].reason is None
+    assert env.past_params[0] == "10/12/2026"  # the 404 date is skipped, the next older one is asked
+    assert "11/12/2026" not in env.past_params
+    assert env.ledger("2026-12-10")["status"] == "stored"
+
+
+def test_403_blocks_without_marking_the_date(env):
+    results = env.run(ist(2026, 12, 15), date(2026, 12, 14), code(403))
+    assert statuses(results)[1:] == [("2026-12-11", "blocked", "http_403")]
+    assert env.mcx_state()["blocked_until"] == env.now + MCX_HARD_COOLDOWN_S
+    assert env.ledger("2026-12-11") is None
+
+
+def test_raw_saved_first(env, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("parser exploded")
+
+    monkeypatch.setattr(step, "parse_past_response", boom)
+    results = env.run(ist(2026, 12, 15), date(2026, 12, 14))
+    past = results[1]
+    assert (past.status, past.reason) == ("error", "parse_error")
+    assert past.raw_file.startswith("mcx_bhavcopy/2026-12/bhavcopy_past_2026-12-11_")
+    assert past.raw_file.endswith(".json.gz")
+    assert (env.raw_root / past.raw_file).is_file()  # saved even though parsing never succeeded
+    assert len(env.past_params) == 1 and env.ctx.mcx_stopped
+    assert env.ledger("2026-12-11") is None
+    log = env.conn.execute(
+        "SELECT raw_file FROM fetch_log WHERE source = 'mcx_bhavcopy_catchup'"
+    ).fetchone()
+    assert log["raw_file"] == past.raw_file
+
+
+def test_raw_save_failure_stops_before_parsing(env, monkeypatch):
+    real = step.save_gz
+
+    def flaky(data, **kwargs):
+        if str(kwargs.get("stem", "")).startswith("bhavcopy_past"):
+            raise OSError("disk full")
+        return real(data, **kwargs)
+
+    def never(*args, **kwargs):
+        raise AssertionError("parsed an answer that was not archived")
+
+    monkeypatch.setattr(step, "save_gz", flaky)
+    monkeypatch.setattr(step, "parse_past_response", never)
+    results = env.run(ist(2026, 12, 15), date(2026, 12, 14))
+    assert (results[1].status, results[1].reason) == ("error", "raw_save_failed")
+    assert len(results) == 2 and len(env.past_params) == 1
+    assert env.ledger("2026-12-11") is None
+
+
+def test_old_gaps_logged_not_fetched(env):
+    # the previous stored date is 45 days back; the window is only the last 30 days
+    old = date(2026, 10, 30)  # a Friday, 46 days before 2026-12-15
+    snap = parse_past_response(past_body(old), requested=old)
+    store_snapshot(env.conn, snap, raw_file=None, raw_sha256=None)
+    results = env.run(ist(2026, 12, 15), date(2026, 12, 14), empty, empty, empty, empty)
+    assert len(results) == 5 and results[0].reason is None
+    first = results[1]
+    assert "gaps older than 30 days are left (D-03)" in first.message
+    assert "2026-11-02" in first.message and "2026-11-13" in first.message  # the oldest gap days
+    assert all("gaps older" not in (r.message or "") for r in results[2:])  # said once
+    window_start = date(2026, 12, 15) - timedelta(days=CATCHUP_WINDOW_DAYS)
+    asked = {datetime.strptime(p, "%d/%m/%Y").date() for p in env.past_params}
+    assert asked and all(d >= window_start for d in asked)  # nothing older was requested
+    assert env.ledger("2026-11-02") is None
+
+
+def test_old_gaps_message_without_candidates(env):
+    # every weekday of the window is already in the ledger; an old gap remains
+    old = date(2026, 10, 26)
+    snap = parse_past_response(past_body(old), requested=old)
+    store_snapshot(env.conn, snap, raw_file=None, raw_sha256=None)
+    for d in catchup_candidates(date(2026, 12, 15), set()):
+        record_no_data(env.conn, d.isoformat(), raw_file=None, raw_sha256=None)
+    results = run_catchup(env.make_ctx(), date(2026, 12, 15))
+    assert [(r.status, r.reason) for r in results] == [("skipped", "no_candidates")]
+    assert "gaps older than 30 days are left (D-03)" in results[0].message
+    assert env.requests == []
+
+
+def test_nothing_to_say_when_no_gaps_and_no_candidates(env):
+    for d in catchup_candidates(date(2026, 12, 15), set()):
+        record_no_data(env.conn, d.isoformat(), raw_file=None, raw_sha256=None)
+    assert run_catchup(env.make_ctx(), date(2026, 12, 15)) == []
+    assert env.requests == []
+
+
+def test_fetch_log_rows(env):
+    env.run(ist(2026, 12, 15), date(2026, 12, 14), ok, empty, ok, ok)
+    rows = env.conn.execute(
+        "SELECT label, status, reason, rows_new FROM fetch_log WHERE source = 'mcx_bhavcopy_catchup' ORDER BY log_id"
+    ).fetchall()
+    assert [(r["label"], r["status"], r["reason"]) for r in rows] == [
+        ("2026-12-11", "ok", None),
+        ("2026-12-10", "ok", "no_data"),
+        ("2026-12-09", "ok", None),
+        ("2026-12-08", "ok", None),
+    ]
+    assert rows[0]["rows_new"] == 57
+    page = env.conn.execute("SELECT status FROM fetch_log WHERE source = 'mcx_bhavcopy'").fetchall()
+    assert [r["status"] for r in page] == ["ok"]
+
+
+def test_request_shape_matches_the_recorded_retry(env):
+    env.run(ist(2026, 12, 15), date(2026, 12, 14), ok)
+    assert PAST_URL == "https://www.mcxindia.com/market-data/bhavcopy/GetDateWiseBhavCopy"
+    url, params = next(r for r in env.requests if r[0] == PAST_URL)
+    assert params == {"InstrumentName": "FUTCOM", "fromDate": "11/12/2026"}
+
+
+def test_catchup_crash_keeps_page_result(env, monkeypatch):
+    def boom(ctx, today):
+        raise RuntimeError("catch-up exploded")
+
+    monkeypatch.setattr(step, "run_catchup", boom)
+    results = env.run(ist(2026, 12, 15), date(2026, 12, 14))
+    assert [(r.source, r.status, r.reason) for r in results] == [
+        ("mcx_bhavcopy", "ok", None),
+        ("mcx_bhavcopy_catchup", "error", "catchup_crashed"),
+    ]
+    assert latest_trade_date(env.conn) == "2026-12-14"
+
+
+def test_a_stored_day_is_never_asked_again(env):
+    """A date that already has real rows is no candidate, so a past answer can never replace it."""
+    env.run(ist(2026, 12, 15), date(2026, 12, 14))
+    assert "14/12/2026" not in env.past_params
