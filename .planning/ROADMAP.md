@@ -72,9 +72,9 @@ Decimal phases appear between their surrounding integers in numeric order.
   2. With `update.bat` registered in Windows Task Scheduler, the update runs every night without the app open and catches up after a missed start; the new rows are in the database the next morning
   3. When one source errors, returns nothing, or returns an HTML error response instead of data, the other sources still update and the failure and its reason are recorded in the fetch log
   4. Running the update twice in a row, or two runs overlapping, creates no duplicate headlines or contract rows and corrupts nothing; a story found by two searches is stored once, with both its published time and its first-fetched time
-**Plans**: 14 plans
+**Plans**: 1/14 plans executed
 **Wave 1**
-- [ ] 02-01: D-01/D-08 past-date bhavcopy retry (one request, Ankesh present), outcome recorded, UAT item 2 closed
+- [x] 02-01: D-01/D-08 past-date bhavcopy retry (one request, Ankesh present), outcome recorded, UAT item 2 closed
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 02-02: Rate guard hardening: cross-process lock, clock clamp, required cooldown, one shared state file with legacy carry-over (WR-01/02/03, IN-01)
@@ -264,7 +264,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 →
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Source Spike and Local Store | 11/11 | In Progress | - |
-| 2. Nightly Futures and News Collection | 0/14 | Planned | - |
+| 2. Nightly Futures and News Collection | 1/14 | In Progress | - |
 | 3. Ten-Year History on One Calendar | 0/TBD | Not started | - |
 | 4. App Shell and Overview | 0/TBD | Not started | - |
 | 5. Tracking Page | 0/TBD | Not started | - |

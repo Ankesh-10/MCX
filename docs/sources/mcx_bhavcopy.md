@@ -6,7 +6,7 @@ Captured: 2026-12-12T11:47:53Z (manifest source `mcx-bhavcopy`, the page with th
 
 What this is: MCX's daily bhavcopy (end-of-day prices for every contract). Facts below are what the capture shows. A fact taken from the research and not re-observed carries the suffix "(research, not re-observed)".
 
-Past-date bhavcopy: untested at the likely-correct URL. The one probe went to `/GetDateWiseBhavCopy` and got MCX's own HTML 404 page, which most likely means the URL was wrong, not that history is missing. See "Quirks" for the evidence and the retry that needs Ankesh's go-ahead.
+Past-date bhavcopy: works for a recent date. The one retry on 2026-12-15 IST asked the page-relative URL `/market-data/bhavcopy/GetDateWiseBhavCopy` for 2026-11-30 and got HTTP 200 JSON, 168 FUTCOM rows, every row dated 11/30/2026. The first probe's 404 was a wrong URL, not missing history. How far back history goes is still unknown. See "Quirks", "Retry result".
 
 ## Columns
 
@@ -48,7 +48,7 @@ The 17 raw columns as captured, with the Python type of the value:
 ## Earliest date
 
 - The page holds one day only: 2026-12-11 in this capture. The saved history therefore starts the day collection starts (docs/PLAN.md says the same).
-- Past dates: MCX's page script offers a date picker with minimum 2003-01-01 (research, not re-observed: this comes from `BhavCopy.js`, which was read in an earlier research session and not re-fetched in this phase). Whether the server returns data that far back is untested; see Quirks.
+- Past dates: the server returned data for 2026-11-30 when asked on 2026-12-15 (see Quirks, "Retry result"). MCX's page script offers a date picker with minimum 2003-01-01 (research, not re-observed: this comes from `BhavCopy.js`, which was read in an earlier research session and not re-fetched in this phase). How far back the server goes is untested: only one recent date (D-08) was tried.
 
 ## Rows per day
 
@@ -71,7 +71,16 @@ The 17 raw columns as captured, with the Python type of the value:
   - The method name `GetDateWiseBhavCopy`, its parameters (`InstrumentName`, `fromDate`), the commodity-wise range method `GetCommoditywiseBhavCopy` and the 2003-01-01 minimum come from `BhavCopy.js` (research, not re-observed).
   - The `fromDate` format is unknown. `convertDateFormat` is not defined in `data.js` or `market-data.js`, the two scripts read. Other scripts named on the page: `/assets/js/global.js`, `/assets/customjs/Developer.js`, `/assets/js/header.js`.
   - Not retried: the project rule is no retry after a block, MCX was in its 600 second cooldown and 11 of the 12 daily MCX requests were used.
-  - **Next step, needs Ankesh's go-ahead (not given yet):** on or after 2026-12-13 IST, one warm-up plus one request: `uv run python -X utf8 scripts/source_spike.py mcx-bhavcopy-past --date 2019-03-01 --date-format dd/mm/yyyy` (the default endpoint is now the page-relative one). If it works, record the date format, the response envelope and how far back it goes here, and Phase 2 can backfill missed nights. Until then, plan as if history starts the day collection starts, and keep the manual bhavcopy CSV import from docs/PLAN.md as the fallback if MCX changes or blocks the site.
+  - **Retry result (D-01, D-08, 2026-12-15 IST):** Ankesh said "go" (date 2026-11-30, confirmed twice on 2026-12-15, 11:44 and 11:53 IST). One warm-up plus one request ran at 2026-12-15T06:24:22Z and 06:24:28Z through the unmodified Phase 1 RateGuard (MCX count 2 of 12 that IST day). Command: `uv run --frozen python -X utf8 scripts/source_spike.py mcx-bhavcopy-past --date 2026-11-30 --date-format dd/mm/yyyy` (exit 0, not repeated).
+    - Request: `GET https://www.mcxindia.com/market-data/bhavcopy/GetDateWiseBhavCopy?InstrumentName=FUTCOM&fromDate=30%2F11%2F2026`. Parameters: `InstrumentName=FUTCOM`, `fromDate=30/11/2026` (dd/mm/yyyy; with day 30 a month-first reading is impossible, so this format is confirmed as the one the server reads as day first).
+    - Answer: HTTP 200, content type `application/json; charset=utf-8`, 56,589 bytes, sha256 `47ef296e9eb322171e15781ab93f98e475add4ae45302d6e72e7d68c1da06476`, manifest outcome `ok`.
+    - Envelope: top-level keys `IsSuccess` (true), `Message` ("Request was successful"), `Data` (a plain list of rows, not the nested `{"Data": {"Data": [...]}}` form), `Metadata` (null). The rows have the same 17 columns as the page's snapshot (`sLTT` null, `Date`, `Symbol`, `ExpiryDate`, `Open`, `High`, `Low`, `Close`, `PreviousClose`, `Volume`, `VolumeInThousands`, `Value`, `OpenInterest`, `DateDisplay`, `InstrumentName`, `StrikePrice`, `OptionType`), symbols still right-padded.
+    - Rows: 168, all `InstrumentName` FUTCOM, 29 distinct symbols (the same 29 as the page). ALUMINIUM 7 rows and ALUMINI 7 rows (14 aluminium rows).
+    - Date values: one distinct value, `11/30/2026` (MM/DD/YYYY), on all 168 rows; `DateDisplay` is `30 Nov 2026` on all. Parsed with `%m/%d/%Y` it equals the requested date 2026-11-30. So the server honoured `fromDate`.
+    - Difference from the page snapshot: the past-date answer has 7 contracts per aluminium symbol, not 6, because it includes the contract expiring that day (30NOV2026) alongside 31DEC2026, 29JAN2027, 26FEB2027, 31MAR2027, 30JUN2027 and 30SEP2027. ALUMINIUM 30NOV2026 had Volume 60, OpenInterest 49 on its last day. The near-month rule (nearest expiry with Volume > 0 and OpenInterest > 0) therefore picks the expiring 30NOV2026 contract on that date, a thin one (Volume 60) next to 31DEC2026 (Volume 1480). One day shows that the expiry-day contract is present; whether it is always present on expiry day is not established. Also on that date ALUMINIUM 26FEB2027 is an untraded settlement row, while ALUMINI 26FEB2027 traded (Volume 1), so which far months trade varies by day and `mcx_quirks.is_traded` must be applied per row.
+    - ALUMINIUM on 2026-11-30: 30NOV2026 (expiring) Open 307.00, High 311.35, Low 305.00, Close 305.80, PreviousClose 308.20, Volume 60, OpenInterest 49; 31DEC2026 Open 304.05, High 304.55, Low 298.80, Close 300.70, PreviousClose 303.55, Volume 1480, OpenInterest 4577.
+    - D-08 trade-off: one recent date (2026-11-30, 15 days back) was tested. It says recent gaps can be filled by date. It does not say how far back history goes; that stays unknown, and one request does not establish it.
+    - Phase 2 next: the label is "works", so plan 02-12 builds the 30-day catch-up (D-02, D-03). Keep the manual bhavcopy CSV import from docs/PLAN.md as the fallback if MCX changes or blocks the site.
 - **MCX website pages versus the library endpoints.** The MCX website itself (`www.mcxindia.com` pages fetched by a web tool) returned HTTP 403 in the events research of plan 01-03 (one request, MCX was not contacted again). The `mcx-data` endpoints answered with HTTP 200 for every request in plan 01-06, within the rate guard, with no 403 in 11 MCX requests. So a 403 seen through a web tool says nothing about whether the library endpoints work; keep the guard on every MCX request anyway.
 - **Where the capture differs from the research.** None for this source: 17,815 rows, 12 aluminium rows and the contract list matched the research.
 
@@ -81,16 +90,19 @@ The 17 raw columns as captured, with the Python type of the value:
 uv run python -X utf8 scripts/source_spike.py mcx-bhavcopy
 ```
 
-One warm-up GET plus one page request, 2 MCX requests. Guard limits, enforced by `RateGuard` and shared across runs: 10 seconds between MCX requests, at most 12 MCX requests per IST day, stop on a 403 or 404, then a 600 second cooldown. Never loop retries against MCX. The page returns today's snapshot only, so a missed day cannot be re-fetched through this page; that is why whether Phase 2 keeps the daily raw file is an open call (see README, N4).
+One warm-up GET plus one page request, 2 MCX requests. Guard limits, enforced by `RateGuard` and shared across runs: 10 seconds between MCX requests, at most 12 MCX requests per IST day, stop on a 403 or 404, then a 600 second cooldown. Never loop retries against MCX. The page returns today's snapshot only, so a missed day cannot be re-fetched through this page; the date-wise endpoint can fetch a past date (see "Retry result"), and that is how Phase 2 plans to catch up missed nights. Whether Phase 2 also keeps the daily raw file is a separate call (see README, N4).
+
+To fetch one past date (one warm-up plus one request, the same guard): `uv run --frozen python -X utf8 scripts/source_spike.py mcx-bhavcopy-past --date YYYY-MM-DD --date-format dd/mm/yyyy`.
 
 To read a page script (for example to look for `convertDateFormat`), `scripts/source_spike.py mcx-asset --path /assets/js/global.js`; from Git Bash set `MSYS_NO_PATHCONV=1` first or the path is rewritten to `C:/Program Files/Git/...` and refused.
 
 ## Raw sample
 
-Committed fixture: `tests/fixtures/mcx_bhavcopy/today_aluminium.json`, sha256 `19be1b4e8fdf59557a64c85da59bf0d5fcb203c6ecb08756d0d0b853075086e4` (the 12 ALUMINIUM and ALUMINI rows plus 3 CARDAMOM rows, symbols still padded). There is no fixture for a past date, because no past-date data was returned (see `tests/fixtures/README.md`, "Not created").
+Committed fixture: `tests/fixtures/mcx_bhavcopy/today_aluminium.json`, sha256 `19be1b4e8fdf59557a64c85da59bf0d5fcb203c6ecb08756d0d0b853075086e4` (the 12 ALUMINIUM and ALUMINI rows plus 3 CARDAMOM rows, symbols still padded). Past-date fixture: `tests/fixtures/mcx_bhavcopy/past_date.json` (the 14 ALUMINIUM and ALUMINI rows of the 2026-11-30 retry plus 3 other FUTCOM rows, symbols still padded); see `tests/fixtures/README.md`.
 
 Git-ignored raw files on this PC (sha256 from the manifest and the fixtures README):
 
 - `data/raw/spike/mcx_bhavcopy/mcx-bhavcopy_20261212T114753_42f953.html`, sha256 `6b544c2b34512fb90b552bba017fa742b96f33ae0ded1a87ca97617c63530aa3`, fetched 2026-12-12T11:47:53Z.
 - `data/raw/spike/mcx_bhavcopy/mcx-bhavcopy_20261212T114753_42f953.json` (the 17,815 extracted rows), sha256 `0bcf41b5792004326d28a09ca7d869fe608658c66cfd87169be35e9a67b78482`.
 - `data/raw/spike/mcx_bhavcopy/mcx-bhavcopy-past_20261212T114908_770314.json` (the 404 page, saved with a .json name), sha256 `84d8a6ce9fdd17438ee2cf7e45b74eb04e2b669e264eee4960df4185df3283b0`.
+- `data/raw/spike/mcx_bhavcopy/mcx-bhavcopy-past_20261215T062428_6c6245.json` (the 2026-11-30 retry, 168 rows, 56,589 bytes), sha256 `47ef296e9eb322171e15781ab93f98e475add4ae45302d6e72e7d68c1da06476`, fetched 2026-12-15T06:24:28Z.

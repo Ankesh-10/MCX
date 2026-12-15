@@ -50,5 +50,5 @@ The other sources have their own, lighter guards: Google News 8 seconds apart wi
 
 ## Open items
 
-- Past-date MCX bhavcopy is untested at the likely-correct URL (`/market-data/bhavcopy/GetDateWiseBhavCopy`). A retry needs Ankesh's go-ahead. See [mcx_bhavcopy.md](mcx_bhavcopy.md).
+- Past-date MCX bhavcopy: works (one request on 2026-12-15 IST for 2026-11-30 at `/market-data/bhavcopy/GetDateWiseBhavCopy`, HTTP 200, 168 FUTCOM rows, all dated 2026-11-30). How far back history goes is still unknown. See [mcx_bhavcopy.md](mcx_bhavcopy.md).
 - PIB ministry-filtered feeds (Mines, Commerce and Industry, Finance) were not listed by PIB; see [pib_rss.md](pib_rss.md).

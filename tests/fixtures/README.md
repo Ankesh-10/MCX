@@ -33,6 +33,15 @@ Research tool for personal use, not investment advice.
 - fetched_at_utc: `2026-12-12T11:47:53Z`
 - kept: all 12 rows whose stripped Symbol is ALUMINIUM or ALUMINI (6 contracts each), plus the first 3 FUTCOM rows of one other symbol (CARDAMOM) to test filtering. Symbols keep their right-padding.
 
+### tests/fixtures/mcx_bhavcopy/past_date.json
+
+- fixture sha256: `1bbc1e299767fa8a8bde374161ad910ed34320c213087d32b67a48ec3d5a8bf6`
+- source raw_file: `mcx_bhavcopy/mcx-bhavcopy-past_20261215T062428_6c6245.json` (manifest source `mcx-bhavcopy-past`; request `GET https://www.mcxindia.com/market-data/bhavcopy/GetDateWiseBhavCopy?InstrumentName=FUTCOM&fromDate=30%2F11%2F2026`)
+- source sha256 (from the manifest): `47ef296e9eb322171e15781ab93f98e475add4ae45302d6e72e7d68c1da06476`
+- fetched_at_utc: `2026-12-15T06:24:28Z`
+- requested date D: 2026-11-30 (every row's `Date` is `11/30/2026`)
+- kept: the original envelope (`IsSuccess`, `Message`, `Data`, `Metadata`) with `Data` (a plain list) cut from 168 rows to 17: all 14 rows whose stripped Symbol is ALUMINIUM or ALUMINI (7 contracts each, including the 30NOV2026 contract that expired that day), plus the first 3 FUTCOM rows of CARDAMOM to test filtering. Symbols keep their right-padding. Written with CRLF line endings like the other JSON fixtures.
+
 ## Yahoo
 
 Source: `yfinance.download` captures from plan 01-06 (one `ok` capture per ticker). Each fixture keeps the CSV header exactly as captured and whole data lines only.
@@ -128,7 +137,3 @@ Source: raw feed bytes from plan 01-06. Each fixture is cut at the byte level af
 - source sha256: `d2348e10184827be212578e9448775ae50c37b5a9faa1423982daf94d7b7d7ed`
 - fetched_at_utc: `2026-12-12T11:46:18Z`
 - kept: the capture's bytes from the start through the closing tag of item 3 of 82 (the first 3 items), then the capture's own closing channel and rss tags. Cut at the byte level, nothing re-serialised.
-
-## Not created
-
-- `tests/fixtures/mcx_bhavcopy/past_date.json`: not created. The past-date bhavcopy probe (manifest source `mcx-bhavcopy-past`, fetched 2026-12-12T11:49:08Z, raw file `mcx_bhavcopy/mcx-bhavcopy-past_20261212T114908_770314.json`, sha256 `84d8a6ce9fdd17438ee2cf7e45b74eb04e2b669e264eee4960df4185df3283b0`) returned MCX's own HTML 404 page, not data, most likely because the root-relative URL was wrong. There are no rows to trim, so no fixture exists. The question is untested, not answered.

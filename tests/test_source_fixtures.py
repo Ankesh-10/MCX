@@ -85,10 +85,28 @@ def test_every_fixture_has_a_readme_entry_with_matching_sha256():
         assert path.stat().st_size <= 50 * 1024, f"{relative} is larger than 50 KB"
 
 
-def test_no_past_date_bhavcopy_fixture_because_the_probe_returned_html():
-    # The 2026-12-12 past-date probe (manifest source mcx-bhavcopy-past) got MCX's HTML 404
-    # page, not rows, so there is nothing to trim. This documents the missing fixture.
-    assert not (FIXTURES / "mcx_bhavcopy" / "past_date.json").exists()
+PAST_DATE_REQUESTED = "2026-11-30"  # the date asked for in the 2026-12-15 retry (plan 02-01)
+
+
+def test_past_date_bhavcopy_fixture_matches_the_retry():
+    # The 2026-12-15 retry (manifest source mcx-bhavcopy-past) asked the page-relative
+    # /market-data/bhavcopy/GetDateWiseBhavCopy for 2026-11-30 and got HTTP 200 JSON.
+    envelope = load("mcx_bhavcopy/past_date.json")
+    assert set(envelope) == {"IsSuccess", "Message", "Data", "Metadata"}
+    assert envelope["IsSuccess"] is True
+    rows = envelope["Data"]
+    assert isinstance(rows, list), "the past-date envelope holds a plain list in Data"
+    assert len(rows) == 17
+    for row in rows:
+        assert set(row) == BHAVCOPY_KEYS
+        assert row["InstrumentName"] == "FUTCOM"
+        assert parse_bhavcopy_date(row["Date"]) == PAST_DATE_REQUESTED
+        assert row["Symbol"] != row["Symbol"].strip(), "Symbol is expected to be right-padded"
+    symbols = [r["Symbol"].strip() for r in rows]
+    assert symbols.count("ALUMINIUM") == 7  # exact match, never prefix
+    assert symbols.count("ALUMINI") == 7
+    # The contract expiring on the requested day is still listed in the past-date answer.
+    assert "30NOV2026" in {r["ExpiryDate"] for r in rows if r["Symbol"].strip() == "ALUMINIUM"}
 
 
 # --- MCX spot archive ------------------------------------------------------------------

@@ -4,10 +4,10 @@ current_phase: 2
 current_phase_name: Nightly Futures and News Collection
 status: executing
 stopped_at: Phase 2 planned (14 plans, 10 waves)
-last_updated: "2026-12-12T22:07:20.480Z"
-last_activity: 2026-12-13
-last_activity_desc: Phase 02 planned; plan check passed
-state_head: 6b1212664ab4fe104fb237a241adf2b1579a3b81
+last_updated: "2026-12-15T06:15:15.890Z"
+last_activity: 2026-12-15
+last_activity_desc: Phase 2 execution started
+state_head: 726a7af82cfb7881e92b77813565c397f00200c5
 progress:
   total_phases: 11
   completed_phases: 0
@@ -23,17 +23,17 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-12)
 
 **Core value:** Every Indian-market series that matters for MCX aluminium lands in one local database lined up by date, so "why did aluminium move on this day?" can be answered from one place, with nothing paid.
-**Current focus:** Phase 01 — Source Spike and Local Store
+**Current focus:** Phase 2 — Nightly Futures and News Collection
 
 ## Current Position
 
-Phase: 2 (Nightly Futures and News Collection) — READY TO EXECUTE
-Plan: 0 of 14 (Phase 2 planned; first plan 02-01 is the D-01/D-08 past-date retry, a live checkpoint with Ankesh)
-Status: Ready to execute Phase 2; Phase 1 still awaits Ankesh's UAT items 1 and 3 (01-UAT.md), then /gsd-verify-work 01
-Last activity: 2026-12-13 — Phase 02 plans written and checked (3 checker iterations, passed); Ankesh decided D-08 recent retry date, D-09 runs at 08:00/14:00/20:30 IST + logon, D-10 delete guards on new tables
+Phase: 2 (Nightly Futures and News Collection) — EXECUTING
+Plan: 1 of 14
+Status: Executing Phase 2
+Last activity: 2026-12-15 — Phase 2 execution started
 Execution note: executors run in no-commit mode (Phase 1 protected-branch guard); the orchestrator makes grouped commits on main and never pushes
 
-Progress: Phase 1 [██████████] 11/11 plans (pending UAT) · Phase 2 [░░░░░░░░░░] 0/14 plans
+Progress: [░░░░░░░░░░] 0%
 
 ## Performance Metrics
 
