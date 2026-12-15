@@ -36,6 +36,10 @@ from mcx_research.store.announcements import AnnouncementRow, insert_announcemen
 from mcx_research.store.runs import finish_run, log_fetch, start_run
 from mcx_research.store.watchlist import enabled_items, sync_seed
 
+
+# these tests count the feeds' own log rows and exit codes; the MCX step has its own tests
+pytestmark = pytest.mark.usefixtures("feeds_only_steps")
+
 RBI_URL = "https://rbi.org.in/pressreleases_rss.xml"
 FIXTURE = Path(__file__).parent / "fixtures" / "rss" / "rbi_press.xml"
 RBI_BYTES = FIXTURE.read_bytes()
@@ -440,8 +444,15 @@ def test_step_result_and_context_shapes():
     assert [StepResult("s", st).bad for st in ("ok", "skipped", "empty", "error", "blocked")] == [
         False, False, True, True, True,
     ]
-    assert list(RunContext.__dataclass_fields__) == ["conn", "run_id", "session", "guards", "started_by", "log"]
+    # the first six are the plan 02-06 contract; the rest serve the MCX step (plan 02-10)
+    assert list(RunContext.__dataclass_fields__)[:6] == [
+        "conn", "run_id", "session", "guards", "started_by", "log",
+    ]
+    assert list(RunContext.__dataclass_fields__)[6:] == [
+        "clock", "raw_root", "mcx_session_factory", "mcx_stopped", "_mcx_session",
+    ]
     assert list(Deps.__dataclass_fields__) == [
         "connect", "session_factory", "guards_factory", "load_watchlist", "clock", "sleep",
+        "mcx_session_factory", "raw_root",
     ]
-    assert [name for name, _ in update.STEPS] == ["feeds"]
+    # (the step order itself is tested in tests/test_bhavcopy_step.py::test_steps_order)

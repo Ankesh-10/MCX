@@ -9,7 +9,10 @@ Research tool for personal use, not investment advice.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 BAD_STATUSES = ("error", "blocked", "empty")
@@ -42,7 +45,18 @@ class StepResult:
 
 @dataclass
 class RunContext:
-    """Everything a step needs for one run."""
+    """Everything a step needs for one run.
+
+    The last five fields serve the MCX step (and plan 02-12's catch-up, which reads
+    ``mcx_session()`` and ``mcx_stopped``):
+
+    - ``clock``: epoch seconds, the same clock the guards use (tests pass a fake one);
+    - ``raw_root``: where raw archives go; None means ``paths.RAW_DIR`` looked up at call time;
+    - ``mcx_session_factory``: builds the warmed-up MCX session (None means no MCX session);
+    - ``mcx_stopped``: set once an MCX request failed or was refused, so nothing else in this
+      run asks MCX again;
+    - the cached session itself, created lazily by ``mcx_session()``.
+    """
 
     conn: Any  # sqlite3.Connection (the type is not imported here: SQL stays in db.py and store/)
     run_id: int
@@ -50,3 +64,30 @@ class RunContext:
     guards: dict  # name -> RateGuard, from loaders.guards.make_guards
     started_by: str
     log: logging.Logger
+    clock: Callable[[], float] = time.time
+    raw_root: Path | None = None
+    mcx_session_factory: Callable[[], Any] | None = None
+    mcx_stopped: bool = False
+    _mcx_session: Any = field(default=None, repr=False)
+
+    def mcx_session(self) -> Any:
+        """The MCX session, created once per run on first use.
+
+        Creating it makes the warm-up GET, which is an MCX request: call
+        ``guards["mcx"].acquire()`` first, so the warm-up is counted and rate-limited.
+        """
+        if self._mcx_session is None:
+            if self.mcx_session_factory is None:
+                raise RuntimeError("this run has no MCX session factory")
+            self._mcx_session = self.mcx_session_factory()
+        return self._mcx_session
+
+    def close_mcx_session(self) -> None:
+        """Close the MCX session if this run created one. Never raises."""
+        session, self._mcx_session = self._mcx_session, None
+        close = getattr(session, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass

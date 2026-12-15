@@ -27,6 +27,7 @@ from mcx_research.config import load_watchlist
 from mcx_research.filelock import FileLock
 from mcx_research.loaders.guards import make_guards
 from mcx_research.paths import UPDATE_LOCK
+from mcx_research.pipeline.bhavcopy import run_bhavcopy
 from mcx_research.pipeline.common import RunContext, StepResult
 from mcx_research.pipeline.feeds import run_feeds
 from mcx_research.pipeline.runlog import LOGGER_NAME, configure_logging, now_ist_text, one_line
@@ -76,6 +77,17 @@ def _default_guards(clock, sleep):
     return make_guards(paths.RATE_STATE, clock=clock, sleep=sleep)
 
 
+def _default_mcx_session():
+    """The MCX session: mcxdata's browser-impersonating session, as the spike runner builds it.
+
+    Creating it makes the warm-up GET, so the MCX step calls guards["mcx"].acquire() first.
+    """
+    from mcxdata.session import get_session
+
+    session, _kind = get_session()
+    return session
+
+
 @dataclass
 class Deps:
     """The outside world of one run; tests replace what they need."""
@@ -86,11 +98,15 @@ class Deps:
     load_watchlist: Callable = load_watchlist
     clock: Callable[[], float] = time.time
     sleep: Callable[[float], None] = time.sleep
+    mcx_session_factory: Callable = _default_mcx_session  # () -> warmed-up MCX session
+    raw_root: Path | None = None  # None: paths.RAW_DIR, looked up when the MCX step saves a page
 
 
-# Source order: mcx -> rss -> google_news (RESEARCH Pattern 5). Plans 02-10 and 02-11 insert
-# ("mcx_bhavcopy", ...) first and ("google_news", ...) last. Read at call time by run_update.
+# Source order: mcx -> rss -> google_news (RESEARCH Pattern 5). MCX goes first because its data
+# cannot be recovered and the PC may sleep mid-run; every step is isolated, so its failure
+# never stops the feeds. Plan 02-11 appends ("google_news", ...). Read at call time by run_update.
 STEPS: list[tuple[str, Callable[[RunContext], list[StepResult]]]] = [
+    ("mcx_bhavcopy", run_bhavcopy),
     ("feeds", run_feeds),
 ]
 
@@ -105,10 +121,13 @@ def _crash_result(name: str, exc: BaseException) -> StepResult:
 
 
 def _run_status(results: list[StepResult]) -> str:
+    """ok, partial or failed. A skipped result did no work, so it neither makes a run bad nor
+    counts as a source that succeeded: "failed" means every source that ran went wrong."""
     bad = sum(1 for r in results if r.bad)
     if bad == 0:
         return "ok"
-    return "failed" if bad == len(results) else "partial"
+    ran = sum(1 for r in results if r.status != "skipped")
+    return "failed" if bad == ran else "partial"
 
 
 def run_update(started_by: str = "cli", *, deps: Deps | None = None) -> int:
@@ -121,6 +140,7 @@ def run_update(started_by: str = "cli", *, deps: Deps | None = None) -> int:
     log = logging.getLogger(LOGGER_NAME)
     conn = deps.connect()
     session = None
+    ctx = None
     run_id = None
     status = "failed"
     try:
@@ -128,7 +148,8 @@ def run_update(started_by: str = "cli", *, deps: Deps | None = None) -> int:
         session = deps.session_factory()
         guards = deps.guards_factory(deps.clock, deps.sleep)
         ctx = RunContext(
-            conn=conn, run_id=run_id, session=session, guards=guards, started_by=started_by, log=log
+            conn=conn, run_id=run_id, session=session, guards=guards, started_by=started_by, log=log,
+            clock=deps.clock, raw_root=deps.raw_root, mcx_session_factory=deps.mcx_session_factory,
         )
         results: list[StepResult] = []
 
@@ -174,6 +195,8 @@ def run_update(started_by: str = "cli", *, deps: Deps | None = None) -> int:
             if run_id is not None:
                 finish_run(conn, run_id, status)
         finally:
+            if ctx is not None:
+                ctx.close_mcx_session()
             close = getattr(session, "close", None)
             if callable(close):
                 try:

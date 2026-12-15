@@ -240,3 +240,22 @@ def tmp_db(tmp_path):
         yield conn
     finally:
         conn.close()
+
+
+# --------------------------------------------------------------------------- #
+# Feed-only pipeline
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def feeds_only_steps(monkeypatch):
+    """Run the update with only the feeds step.
+
+    The feed tests count fetch_log rows and exit codes for the feeds alone; the MCX step has its
+    own tests (tests/test_bhavcopy_step.py), and without this fixture it adds one more log row
+    to every run. Test modules apply it with ``pytestmark = pytest.mark.usefixtures(...)``.
+    """
+    from mcx_research.pipeline import update
+    from mcx_research.pipeline.feeds import run_feeds
+
+    monkeypatch.setattr(update, "STEPS", [("feeds", run_feeds)])

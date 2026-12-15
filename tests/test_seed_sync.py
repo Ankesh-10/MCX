@@ -8,12 +8,18 @@ Research tool for personal use, not investment advice.
 import tomllib
 from pathlib import Path
 
+import pytest
+
 from mcx_research.config import load_watchlist
 from mcx_research.db import connect
 from mcx_research.loaders.guards import make_guards
 from mcx_research.paths import CONFIG_DIR
 from mcx_research.pipeline.update import EXIT_OK, EXIT_PARTIAL, Deps, run_update
 from mcx_research.store.watchlist import enabled_items, sync_seed
+
+
+# these tests count the feeds' own log rows and exit codes; the MCX step has its own tests
+pytestmark = pytest.mark.usefixtures("feeds_only_steps")
 
 RBI_URL = "https://rbi.org.in/pressreleases_rss.xml"
 RBI_BYTES = (Path(__file__).parent / "fixtures" / "rss" / "rbi_press.xml").read_bytes()

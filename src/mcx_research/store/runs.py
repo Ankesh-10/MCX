@@ -76,6 +76,19 @@ def log_fetch(
     )
 
 
+def count_fetches_since(conn: sqlite3.Connection, *, source: str, reason: str, since_utc: str) -> int:
+    """How many fetch_log rows of ``source`` carry ``reason`` and started at or after ``since_utc``.
+
+    ``since_utc`` is a "YYYY-MM-DDTHH:MM:SSZ" text (see store.timeutil.utc_text); the stored
+    started_at values use the same format, so the text comparison is a time comparison.
+    """
+    row = conn.execute(
+        "SELECT COUNT(*) FROM fetch_log WHERE source = ? AND reason = ? AND started_at >= ?",
+        (source, reason, since_utc),
+    ).fetchone()
+    return int(row[0])
+
+
 def finish_run(conn: sqlite3.Connection, run_id: int, status: str, *, now: datetime | None = None) -> None:
     """Close a run row: set finished_at and the final status."""
     conn.execute(

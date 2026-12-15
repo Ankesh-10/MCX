@@ -14,6 +14,10 @@ from mcx_research.loaders.guards import make_guards
 from mcx_research.loaders.rss_feeds import FeedLanguageError, normalise_link, parse_feed
 from mcx_research.pipeline.update import EXIT_FAILED, EXIT_OK, EXIT_PARTIAL, Deps, run_update
 
+
+# these tests count the feeds' own log rows and exit codes; the MCX step has its own tests
+pytestmark = pytest.mark.usefixtures("feeds_only_steps")
+
 FIXTURES = Path(__file__).parent / "fixtures" / "rss"
 RBI_PRESS = (FIXTURES / "rbi_press.xml").read_bytes()
 RBI_NOTIF = (FIXTURES / "rbi_notifications.xml").read_bytes()
