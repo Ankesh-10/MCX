@@ -8,6 +8,11 @@ in logs/update.log. The update never prompts for input (it runs unattended under
 Exit codes: 0 all ok, 1 partial (some source failed), 2 failed or crashed, 3 skipped because
 another run holds the lock.
 
+A run that starts before the network is back (Task Scheduler's "run as soon as possible after a
+missed start" fires right after wake, often before Wi-Fi) waits up to 300 s for it, then ends as
+failed with the reason ``no_network`` and fetches nothing. The wait is a bare TCP connect to
+news.google.com:443 every 15 s: no HTTP request and no contact with MCX.
+
 Research tool for personal use, not investment advice.
 """
 
@@ -16,6 +21,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import socket
 import sys
 import time
 from collections.abc import Callable, Sequence
@@ -41,8 +47,10 @@ __all__ = [
     "RunContext",
     "STEPS",
     "StepResult",
+    "default_network_probe",
     "main",
     "run_update",
+    "wait_for_network",
 ]
 
 EXIT_OK = 0
@@ -53,6 +61,12 @@ EXIT_LOCKED = 3
 STARTED_BY_CHOICES = ("cli", "scheduler", "ui")
 
 USER_AGENT = "mcx-research/0.2 (personal research tool)"
+
+# The run-start network wait (RESEARCH Pattern 5): probe every 15 s for up to 300 s.
+NETWORK_PROBE_ADDRESS = ("news.google.com", 443)
+NETWORK_PROBE_TIMEOUT_S = 5
+NETWORK_DEADLINE_S = 300.0
+NETWORK_INTERVAL_S = 15.0
 
 
 # --------------------------------------------------------------------------- #
@@ -89,6 +103,46 @@ def _default_mcx_session():
     return session
 
 
+def default_network_probe() -> bool:
+    """True when a TCP connection to news.google.com:443 opens. A bare connect: no HTTP request
+    is sent and MCX is never contacted. Looked up through the module globals when a run starts,
+    so the test suite can replace it."""
+    try:
+        connection = socket.create_connection(NETWORK_PROBE_ADDRESS, timeout=NETWORK_PROBE_TIMEOUT_S)
+    except OSError:
+        return False
+    try:
+        connection.close()
+    except OSError:
+        pass
+    return True
+
+
+def wait_for_network(
+    probe: Callable[[], bool],
+    *,
+    deadline_s: float = NETWORK_DEADLINE_S,
+    interval_s: float = NETWORK_INTERVAL_S,
+    clock: Callable[[], float] = time.time,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Call ``probe`` until it returns True or ``deadline_s`` seconds have passed. Never raises.
+
+    A probe that returns False or raises counts as "offline"; the wait is ``interval_s`` between
+    probes. With the defaults that is a probe at 0 s, 15 s, ... 300 s (21 probes, 20 sleeps).
+    """
+    started = clock()
+    while True:
+        try:
+            if probe():
+                return True
+        except Exception:
+            pass  # any probe failure means "not online yet"
+        if clock() - started + interval_s > deadline_s:
+            return False
+        sleep(interval_s)
+
+
 @dataclass
 class Deps:
     """The outside world of one run; tests replace what they need."""
@@ -101,6 +155,7 @@ class Deps:
     sleep: Callable[[float], None] = time.sleep
     mcx_session_factory: Callable = _default_mcx_session  # () -> warmed-up MCX session
     raw_root: Path | None = None  # None: paths.RAW_DIR, looked up when the MCX step saves a page
+    network_probe: Callable[[], bool] | None = None  # None: default_network_probe, looked up at run start
 
 
 # Source order: mcx -> rss -> google_news (RESEARCH Pattern 5). MCX goes first because its data
@@ -148,6 +203,26 @@ def run_update(started_by: str = "cli", *, deps: Deps | None = None) -> int:
     status = "failed"
     try:
         run_id = start_run(conn, started_by)
+
+        # No source is asked before the network is up (a run right after wake often starts
+        # offline). Offline after the deadline: one "network" row says why, nothing else is
+        # written, and the run ends failed (the finally block below closes the run row).
+        probe = deps.network_probe or default_network_probe
+        if not wait_for_network(
+            probe,
+            deadline_s=NETWORK_DEADLINE_S,
+            interval_s=NETWORK_INTERVAL_S,
+            clock=deps.clock,
+            sleep=deps.sleep,
+        ):
+            log.error("no network after %d s; nothing fetched", int(NETWORK_DEADLINE_S))
+            log_fetch(
+                conn, run_id, source="network", status="error", reason="no_network",
+                message=f"no network after {int(NETWORK_DEADLINE_S)} s; nothing fetched",
+            )
+            status = "failed"
+            return EXIT_FAILED
+
         session = deps.session_factory()
         guards = deps.guards_factory(deps.clock, deps.sleep)
         ctx = RunContext(

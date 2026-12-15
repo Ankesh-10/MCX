@@ -72,7 +72,7 @@ Decimal phases appear between their surrounding integers in numeric order.
   2. With `update.bat` registered in Windows Task Scheduler, the update runs every night without the app open and catches up after a missed start; the new rows are in the database the next morning
   3. When one source errors, returns nothing, or returns an HTML error response instead of data, the other sources still update and the failure and its reason are recorded in the fetch log
   4. Running the update twice in a row, or two runs overlapping, creates no duplicate headlines or contract rows and corrupts nothing; a story found by two searches is stored once, with both its published time and its first-fetched time
-**Plans**: 12/14 plans executed
+**Plans**: 14/14 plans executed
 **Wave 1**
 - [x] 02-01: D-01/D-08 past-date bhavcopy retry (one request, Ankesh present), outcome recorded, UAT item 2 closed
 
@@ -102,10 +102,10 @@ Decimal phases appear between their surrounding integers in numeric order.
 - [x] 02-12: 30-day bhavcopy catch-up, built only if the 02-01 retry worked (D-02, D-03)
 
 **Wave 9** *(blocked on Wave 8 completion)*
-- [ ] 02-13: Network wait, isolation and no-duplicate proofs across every source (offline)
+- [x] 02-13: Network wait, isolation and no-duplicate proofs across every source (offline)
 
 **Wave 10** *(blocked on Wave 9 completion)*
-- [ ] 02-14: Ankesh's go-ahead, then the first real collection (two update.bat runs); Ankesh registers the task (end-of-phase check)
+- [x] 02-14: Ankesh's go-ahead, then the first real collection (two update.bat runs); Ankesh registers the task (end-of-phase check)
 
 ### Phase 3: Ten-Year History on One Calendar
 **Goal**: About 10 years of MCX aluminium spot and the Indian market series are in the local database and updated every night, and any of them can be lined up on one MCX trading-day calendar, with returns calculated the same way everywhere
@@ -264,7 +264,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 →
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Source Spike and Local Store | 11/11 | In Progress | - |
-| 2. Nightly Futures and News Collection | 12/14 | In Progress | - |
+| 2. Nightly Futures and News Collection | 14/14 | In Progress | - |
 | 3. Ten-Year History on One Calendar | 0/TBD | Not started | - |
 | 4. App Shell and Overview | 0/TBD | Not started | - |
 | 5. Tracking Page | 0/TBD | Not started | - |

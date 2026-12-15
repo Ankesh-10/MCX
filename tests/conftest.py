@@ -199,6 +199,24 @@ def _redirect_live_paths(monkeypatch, tmp_path_factory):
 
 
 # --------------------------------------------------------------------------- #
+# Pipeline tests run "online"
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture(autouse=True)
+def _online_probe(monkeypatch):
+    """Make the run-start network wait see an always-online network, without any connection.
+
+    update.run_update waits for the network before any source (plan 02-13). The real probe opens a
+    TCP connection, which the blocker above refuses, so every pipeline test would wait 300 s and
+    end as failed. Tests of the offline path pass ``Deps.network_probe`` explicitly instead.
+    """
+    from mcx_research.pipeline import update  # inside the fixture: conftest import stays cheap
+
+    monkeypatch.setattr(update, "default_network_probe", lambda: True)
+
+
+# --------------------------------------------------------------------------- #
 # Session guard on the live database
 # --------------------------------------------------------------------------- #
 
