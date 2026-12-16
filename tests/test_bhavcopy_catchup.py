@@ -20,6 +20,7 @@ import pytest
 
 from mcx_research.loaders.guards import MCX_HARD_COOLDOWN_S, MCX_SOFT_COOLDOWN_S, make_guards
 from mcx_research.loaders.mcx_bhavcopy import (
+    EMPTY_FAILED_REASON,
     MIN_FUTCOM_ROWS,
     PER_DATE_REASONS,
     BhavcopyValidationError,
@@ -58,6 +59,7 @@ PAST_FIXTURE = (FIXTURES / "past_date.json").read_bytes()
 PAGE = (FIXTURES / "page_trimmed.html").read_bytes()
 D01_DATE = date(2026, 11, 30)  # the date the 2026-12-15 retry asked for (fixtures README entry)
 JSON_TYPE = "application/json; charset=utf-8"
+WARMUP_URL = "https://www.mcxindia.com/"  # what the real session factory's warm-up GET asks
 WATCHLIST = {"instruments": {"mcx_aluminium": {"source": "mcx", "symbol": "ALUMINIUM", "enabled": True}}}
 
 
@@ -143,6 +145,46 @@ def failed_envelope(day):
     return FakeResponse(200, FAILED_ENVELOPES[0], JSON_TYPE)
 
 
+# 02-REVIEW WR-R1: a failed envelope that is clean empty (no rows, no error-like message) may be how
+# MCX answers a holiday; it gets the bounded retry instead of the hard block.
+CLEAN_EMPTY_FAILED = [
+    b'{"IsSuccess": false, "Message": null, "Data": null}',
+    b'{"IsSuccess": false, "Data": null}',
+    b'{"IsSuccess": false, "Message": "", "Data": []}',
+    b'{"IsSuccess": false, "Message": "No record found", "Data": null, "Metadata": null}',
+    b'{"IsSuccess": false, "Message": "No data", "Data": {}}',
+    b'{"IsSuccess": false, "Message": "   ", "Data": null}',
+]
+# ... while anything that reads like a server problem, or is odd, keeps CR-01's hard block
+STILL_BLOCKED_ENVELOPES = [
+    b'{"IsSuccess": false, "Message": "Internal Server Error", "Data": null}',
+    b'{"IsSuccess": false, "Message": "Rate limit exceeded", "Data": null}',
+    b'{"IsSuccess": false, "Message": "Access denied", "Data": []}',
+    b'{"IsSuccess": false, "Message": null, "Data": [{"Symbol": "X"}]}',  # rows with a failure flag
+    b'{"IsSuccess": false, "Message": null}',  # no Data key at all
+    b'{"IsSuccess": false, "Message": null, "Data": "oops"}',
+    b'{"IsSuccess": null, "Message": null, "Data": null}',
+    b'{"IsSuccess": 0, "Message": null, "Data": null}',
+]
+
+
+# 02-REVIEW WR-F1: only these whole-message phrases (or an empty Message) are a clean empty answer
+NO_DATA_MESSAGES = [
+    "no data", "No Data Found", "no record found", "No record(s) found", "no records", "No records found",
+    "data not found", "Record not found", "  No data.  ", "NO DATA AVAILABLE",
+]
+# ... every other text is a refusal and stays the hard bad_envelope block
+REFUSAL_MESSAGES = [
+    "Request Rejected", "Please try after some time", "Bad Request", "Not Found",
+    "Unable to process your request", "Slow down", "Quota reached",
+    "No data, you are being throttled", "Holiday", "No data found for your plan", "none",
+]
+
+
+def clean_empty_failed(day):
+    return FakeResponse(200, CLEAN_EMPTY_FAILED[0], JSON_TYPE)
+
+
 class FakeSession:
     """Serves the page (one queued answer) and past-date answers (queued callables, then ok)."""
 
@@ -175,6 +217,7 @@ class Env:
         )
         self.raw_root = tmp_path / "raw"
         self.requests: list[tuple[str, dict | None]] = []
+        self.session_error: Exception | None = None  # makes the next session build fail
         self.page_answers: list = []
         self.past_answers: list = []
         self.ctx: RunContext | None = None
@@ -183,6 +226,23 @@ class Env:
     def past_params(self) -> list[str]:
         """The fromDate values sent, in order (dd/mm/yyyy)."""
         return [p["fromDate"] for url, p in self.requests if url == PAST_URL]
+
+    @property
+    def warmups(self) -> int:
+        """Warm-up GETs the fake session factory made (the real factory makes one per session)."""
+        return sum(1 for url, _ in self.requests if url == WARMUP_URL)
+
+    @property
+    def real_requests(self) -> int:
+        """Every request that would have reached MCX: warm-ups, page GETs and past-date GETs."""
+        return len(self.requests)
+
+    def build_session(self) -> FakeSession:
+        """Like mcxdata's real factory: building the session sends a warm-up GET to MCX."""
+        self.requests.append((WARMUP_URL, None))
+        if self.session_error is not None:
+            raise self.session_error
+        return FakeSession(self)
 
     @property
     def page_gets(self) -> int:
@@ -201,7 +261,7 @@ class Env:
             log=logging.getLogger("test"),
             clock=self.clock,
             raw_root=self.raw_root,
-            mcx_session_factory=lambda: FakeSession(self),
+            mcx_session_factory=self.build_session,
         )
         return self.ctx
 
@@ -300,6 +360,42 @@ def test_parse_past_failed_envelope_is_not_a_holiday(body):
     assert exc.value.reason not in PER_DATE_REASONS  # so the catch-up writes no ledger row
 
 
+@pytest.mark.parametrize("body", CLEAN_EMPTY_FAILED)
+def test_parse_past_clean_empty_failed_envelope_is_retryable_not_a_block(body):
+    """02-REVIEW WR-R1: IsSuccess false with no rows and no error-like message is its own reason."""
+    with pytest.raises(BhavcopyValidationError) as exc:
+        parse_past_response(body, requested=D01_DATE)
+    assert exc.value.reason == EMPTY_FAILED_REASON == "empty_failed_envelope"
+    assert exc.value.reason not in PER_DATE_REASONS and exc.value.reason != "bad_envelope"
+
+
+@pytest.mark.parametrize("body", STILL_BLOCKED_ENVELOPES)
+def test_parse_past_server_looking_failed_envelopes_stay_a_block(body):
+    with pytest.raises(BhavcopyValidationError) as exc:
+        parse_past_response(body, requested=D01_DATE)
+    assert exc.value.reason == "bad_envelope"
+
+
+@pytest.mark.parametrize("message", NO_DATA_MESSAGES + [None, "", " "])
+@pytest.mark.parametrize("data", [None, [], {}])
+def test_parse_past_known_no_data_message_is_clean_empty(message, data):
+    """02-REVIEW WR-F1: an empty/None Message or a known no-data phrase is the clean empty answer."""
+    body = json.dumps({"IsSuccess": False, "Message": message, "Data": data}).encode()
+    with pytest.raises(BhavcopyValidationError) as exc:
+        parse_past_response(body, requested=D01_DATE)
+    assert exc.value.reason == EMPTY_FAILED_REASON
+
+
+@pytest.mark.parametrize("message", REFUSAL_MESSAGES)
+@pytest.mark.parametrize("data", [None, [], {}])
+def test_parse_past_any_other_message_stays_a_block(message, data):
+    """02-REVIEW WR-F1: a refusal text (deny-list misses) is bad_envelope, never a clean empty."""
+    body = json.dumps({"IsSuccess": False, "Message": message, "Data": data}).encode()
+    with pytest.raises(BhavcopyValidationError) as exc:
+        parse_past_response(body, requested=D01_DATE)
+    assert exc.value.reason == "bad_envelope"
+
+
 def test_parse_past_wrong_date_refused():
     with pytest.raises(BhavcopyValidationError) as exc:
         parse_past_response(past_body(D01_DATE), requested=date(2026, 12, 1))
@@ -324,6 +420,7 @@ def test_parse_past_wrong_date_refused():
 def test_parse_past_per_date_reasons_exact():
     assert PER_DATE_REASONS == {"date_mismatch", "too_few_rows", "missing_columns", "duplicate_contract"}
     assert "html_instead_of_json" not in PER_DATE_REASONS and "not_json" not in PER_DATE_REASONS
+    assert EMPTY_FAILED_REASON not in PER_DATE_REASONS and "bad_envelope" not in PER_DATE_REASONS
 
 
 def test_parse_past_html_and_not_json_refused():
@@ -434,7 +531,10 @@ def test_budget(env, left, expected):
     env.now = ist(2026, 12, 15).timestamp()
     env.requests.clear()
     env.past_answers = []
-    results = run_catchup(env.make_ctx(), date(2026, 12, 15))
+    ctx = env.make_ctx()
+    ctx.mcx_session()  # the session (and its already counted warm-up) exists: see the warm-up tests
+    env.requests.clear()
+    results = run_catchup(ctx, date(2026, 12, 15))
     assert len(env.past_params) == expected
     assert len(env.past_params) <= CATCHUP_MAX_PER_RUN
     if expected == 0:
@@ -446,9 +546,35 @@ def test_budget(env, left, expected):
         assert env.mcx_state()["count"] == 12 - left + expected
 
 
+@pytest.mark.parametrize(
+    ("left", "past_expected"), [(12, 3), (7, 3), (6, 3), (5, 2), (4, 1), (3, 0), (2, 0), (0, 0)]
+)
+def test_budget_includes_the_warmup_when_no_session_exists(env, left, past_expected):
+    """02-REVIEW CR-R1: no session yet means the first past request builds it, which is a real
+    warm-up GET. It is counted by the guard first and comes out of the run's budget, so warm-up +
+    past requests <= min(CATCHUP_MAX_PER_RUN, left - CATCHUP_RESERVE) and the guard count equals
+    the number of requests really sent."""
+    for _ in range(12 - left):
+        env.guards["mcx"].acquire()
+    env.requests.clear()
+    results = run_catchup(env.make_ctx(), date(2026, 12, 15))
+    assert len(env.past_params) == past_expected
+    budget = max(0, min(CATCHUP_MAX_PER_RUN, left - CATCHUP_RESERVE))
+    if past_expected == 0:
+        assert env.real_requests == 0 and env.warmups == 0  # nothing built, nothing sent
+        assert [(r.status, r.reason) for r in results] == [("skipped", "catchup_budget")]
+        assert env.mcx_state()["count"] == 12 - left
+    else:
+        assert env.warmups == 1
+        assert env.real_requests == 1 + past_expected <= budget
+        assert env.mcx_state()["count"] == 12 - left + env.real_requests  # guard == real requests
+
+
 def test_budget_request_spacing_goes_through_guard(env):
     run_catchup(env.make_ctx(), date(2026, 12, 15))
-    assert env.mcx_state()["count"] == 4  # four past requests, each counted by the shared guard
+    # the warm-up and three past requests, each counted by the shared guard (four in all)
+    assert env.real_requests == env.mcx_state()["count"] == 4
+    assert env.warmups == 1 and len(env.past_params) == 3
 
 
 # --------------------------------------------------------------------------- #
@@ -472,12 +598,14 @@ def test_later_run_with_stored_snapshot_continues_the_catchup(env):
         ("2026-12-11", "ok", None),
         ("2026-12-10", "ok", None),
         ("2026-12-09", "ok", None),
-        ("2026-12-08", "ok", None),
     ]
     assert env.page_gets == 0
-    assert env.past_params == ["11/12/2026", "10/12/2026", "09/12/2026", "08/12/2026"]
-    assert len(env.past_params) <= CATCHUP_MAX_PER_RUN
-    assert env.mcx_state()["count"] == 4  # four past requests, no page, no warm-up
+    assert env.past_params == ["11/12/2026", "10/12/2026", "09/12/2026"]
+    # 02-REVIEW CR-R1: the warm-up is a real request, so warm-up + past dates stay within the
+    # per-run budget of 4, and the guard counted every request that was really sent
+    assert env.warmups == 1
+    assert env.real_requests == 1 + len(env.past_params) <= CATCHUP_MAX_PER_RUN
+    assert env.mcx_state()["count"] == env.real_requests == 4
     assert not any(r.bad for r in results)
 
 
@@ -490,7 +618,9 @@ def test_day_total_never_exceeds_the_cap_across_runs(env):
     assert used_after_first == 2 + 4  # warm-up, page, four past dates
 
     env.run(ist(2026, 12, 15, 14, 0), None)
-    assert env.page_gets == 0 and len(env.past_params) == 4
+    # CR-R1: left 6 - reserve 2 = 4 requests for the run, one of them the new session's warm-up
+    assert env.page_gets == 0 and env.warmups == 1 and len(env.past_params) == 3
+    assert env.real_requests == 4
     assert env.mcx_state()["count"] == 10
 
     # 2 requests left, the reserve is 2: nothing more is asked by the later runs
@@ -503,11 +633,11 @@ def test_day_total_never_exceeds_the_cap_across_runs(env):
     assert env.mcx_state()["count"] <= 12
     assert env.guards["mcx"].remaining_today() == CATCHUP_RESERVE
 
-    # eight distinct past dates over the day, none asked twice
+    # seven distinct past dates over the day (4 + 3), none asked twice
     asked = [r["label"] for r in env.conn.execute(
         "SELECT label FROM fetch_log WHERE source = 'mcx_bhavcopy_catchup' AND label IS NOT NULL"
     ).fetchall()]
-    assert len(asked) == 8 and len(set(asked)) == 8
+    assert len(asked) == 7 and len(set(asked)) == 7
 
     # a new IST day starts a new count
     env.run(ist(2026, 12, 16, 8, 0), None)
@@ -516,11 +646,60 @@ def test_day_total_never_exceeds_the_cap_across_runs(env):
 
 def test_later_run_never_exceeds_the_cap_when_the_day_is_nearly_used(env):
     store_expected_session(env)
-    for _ in range(9):  # 9 requests already used today: 3 left, reserve 2, so one past date
+    for _ in range(8):  # 8 requests used today: 4 left, reserve 2, one for the warm-up, so one past date
         env.guards["mcx"].acquire()
     env.run(ist(2026, 12, 15), None)
     assert env.past_params == ["11/12/2026"]
+    assert env.warmups == 1 and env.real_requests == 2
     assert env.mcx_state()["count"] == 10
+
+
+def test_later_run_with_three_left_asks_nothing(env):
+    """3 left - reserve 2 - warm-up 1 = 0: no session is built, no request is sent (CR-R1)."""
+    store_expected_session(env)
+    for _ in range(9):
+        env.guards["mcx"].acquire()
+    results = env.run(ist(2026, 12, 15), None)
+    assert env.requests == [] and env.warmups == 0
+    assert [(r.status, r.reason) for r in results[1:]] == [("skipped", "catchup_budget")]
+    assert env.mcx_state()["count"] == 9
+
+
+def test_runs_across_a_full_ist_day_never_exceed_twelve_real_requests(env):
+    """CR-R1: the old hole sent one uncounted warm-up per later run. Whatever the number of runs,
+    the requests really sent in one IST day stay within the cap and equal the guard's count."""
+    sent = 0
+    first = env.run(ist(2026, 12, 15, 8, 0), date(2026, 12, 14))
+    assert first[0].reason is None
+    sent += env.real_requests
+    for hour, minute in [(9, 0), (11, 0), (14, 0), (17, 0), (20, 30), (22, 0), (23, 30)]:
+        env.run(ist(2026, 12, 15, hour, minute), None)
+        sent += env.real_requests
+        assert env.mcx_state()["count"] == sent  # the guard counted every real request
+        assert sent <= 12
+    assert env.guards["mcx"].remaining_today() >= CATCHUP_RESERVE
+
+
+def test_later_run_session_build_failure_is_session_failed_with_a_cooldown(env):
+    """CR-R1: a failing session build was catchup_crashed with no cooldown; now it is the same
+    soft-cooldown session_failed as the page step, and no past date is asked."""
+    store_expected_session(env)
+    env.session_error = ConnectionError("network is down")
+    results = env.run(ist(2026, 12, 15), None)
+    assert [(r.source, r.status, r.reason) for r in results] == [
+        ("mcx_bhavcopy", "skipped", "snapshot_stored"),
+        ("mcx_bhavcopy_catchup", "error", "session_failed"),
+    ]
+    assert "ConnectionError" in results[1].message
+    assert env.past_params == [] and env.warmups == 1
+    assert env.mcx_state()["blocked_until"] == env.now + MCX_SOFT_COOLDOWN_S
+    assert env.mcx_state()["count"] == 1  # the attempted warm-up was counted
+    assert env.ctx.mcx_stopped
+
+    # a minute later the cooldown holds: nothing is asked, no second session build
+    env.session_error = None
+    env.run(ist(2026, 12, 15, 8, 1), None)
+    assert env.requests == []
 
 
 def test_later_run_after_a_block_does_no_catchup(env):
@@ -666,7 +845,9 @@ def test_record_unusable_counts_attempts(tmp_db):
                            attempted_on="2026-12-18")
     assert unusable_attempts(tmp_db)["2026-12-11"] == (2, "2026-12-18")
     row = tmp_db.execute("SELECT note, raw_file FROM mcx_bhavcopy_days WHERE trade_date = '2026-12-11'").fetchone()
-    assert (row["note"], row["raw_file"]) == ("bad_value; attempts=2; last=2026-12-18", "b")
+    # 02-REVIEW IN-R4: the first raw file stays; the later attempt's file is named in the note
+    assert (row["note"], row["raw_file"]) == (
+        "bad_value; later raw files: b; attempts=2; last=2026-12-18", "a")
     # a legacy row without a count is one attempt on its first-fetched day, and counts on from there
     assert record_unusable(tmp_db, "2026-12-10", reason="date_mismatch", raw_file=None, raw_sha256=None)
     attempts, _ = unusable_attempts(tmp_db)["2026-12-10"]
@@ -709,7 +890,9 @@ def test_unusable_retry_failing_again_counts_an_attempt(env):
     env.run(ist(2026, 12, 15), date(2026, 12, 14), too_short)
     env.run(ist(2026, 12, 18), date(2026, 12, 17), ok, ok, too_short)  # 12-16, 12-15, then 12-11 again
     assert env.past_params == ["16/12/2026", "15/12/2026", "11/12/2026"]
-    assert env.ledger("2026-12-11")["note"] == "too_few_rows; attempts=2; last=2026-12-18"
+    note = env.ledger("2026-12-11")["note"]
+    # the second raw file is listed in the note since IN-R4; the attempt count is what this checks
+    assert note.startswith("too_few_rows") and note.endswith("; attempts=2; last=2026-12-18")
 
 
 @pytest.mark.parametrize(
@@ -909,3 +1092,64 @@ def test_a_stored_day_is_never_asked_again(env):
     """A date that already has real rows is no candidate, so a past answer can never replace it."""
     env.run(ist(2026, 12, 15), date(2026, 12, 14))
     assert "14/12/2026" not in env.past_params
+
+
+@pytest.mark.parametrize("body", STILL_BLOCKED_ENVELOPES[:3])
+def test_server_looking_failed_envelope_still_blocks_and_writes_no_row(env, body):
+    """02-REVIEW WR-R1 keeps CR-01: an error-like failed envelope is a hard block, no ledger row."""
+    results = env.run(
+        ist(2026, 12, 15), date(2026, 12, 14), lambda day: FakeResponse(200, body, JSON_TYPE)
+    )
+    assert statuses(results)[1:] == [("2026-12-11", "blocked", "bad_envelope")]
+    assert env.ledger("2026-12-11") is None
+    assert env.mcx_state()["blocked_until"] == env.now + MCX_HARD_COOLDOWN_S
+    assert env.ctx.mcx_stopped
+
+
+def test_clean_empty_failed_envelope_is_unusable_with_an_attempt_and_no_cooldown(env):
+    """02-REVIEW WR-R1: the first sighting records one bounded attempt, ends tonight's catch-up,
+    and starts no cooldown."""
+    results = env.run(ist(2026, 12, 15), date(2026, 12, 14), clean_empty_failed)
+    assert statuses(results)[1:] == [("2026-12-11", "error", "empty_failed_envelope")]
+    assert env.past_params == ["11/12/2026"]  # stopped after the first sighting
+    row = env.ledger("2026-12-11")
+    assert row["status"] == "unusable"
+    assert row["note"] == "empty_failed_envelope; attempts=1; last=2026-12-15"
+    assert row["raw_file"] and (env.raw_root / row["raw_file"]).is_file()  # the answer is archived
+    assert env.mcx_state().get("blocked_until", 0) in (0, None)  # no cooldown
+    assert not env.ctx.mcx_stopped
+
+
+def test_repeated_clean_empty_failed_date_does_not_stall_older_gaps(env):
+    """02-REVIEW WR-R1: a weekday holiday that MCX answers {"IsSuccess": false, "Data": null} is
+    retried after 3 days, at most 3 attempts, and the older gaps behind it are still reached."""
+    # night 1: 12-11 answers the clean empty failure; this run stops after it
+    env.run(ist(2026, 12, 15, 8, 0), date(2026, 12, 14), clean_empty_failed)
+    assert env.ledger("2026-12-11")["note"].endswith("attempts=1; last=2026-12-15")
+
+    # the 14:00 run the same day does not ask 12-11 (not due) and reaches the dates behind it
+    env.run(ist(2026, 12, 15, 14, 0), None)
+    assert "11/12/2026" not in env.past_params
+    assert env.past_params == ["10/12/2026", "09/12/2026", "08/12/2026"][: len(env.past_params)]
+    assert env.past_params and env.ledger("2026-12-10")["status"] == "stored"
+    assert env.mcx_state().get("blocked_until", 0) in (0, None)
+
+    # three days later it is due again (attempt 2): the run goes on to the older dates
+    env.run(ist(2026, 12, 18, 8, 0), date(2026, 12, 17), ok, ok, clean_empty_failed)
+    assert env.past_params[:3] == ["16/12/2026", "15/12/2026", "11/12/2026"]
+    assert len(env.past_params) > 3  # not stalled: the dates behind the holiday were asked too
+    assert env.ledger("2026-12-11")["note"].endswith("attempts=2; last=2026-12-18")
+    assert env.mcx_state().get("blocked_until", 0) in (0, None)
+
+    # attempt 3
+    env.run(ist(2026, 12, 21, 8, 0), date(2026, 12, 18), clean_empty_failed)
+    assert env.past_params[0] == "11/12/2026"
+    assert env.ledger("2026-12-11")["note"].endswith("attempts=3; last=2026-12-21")
+
+    # given up: never asked again, later runs go straight to other dates
+    for moment, page_day in ((ist(2026, 12, 24, 8, 0), date(2026, 12, 23)), (ist(2027, 1, 5, 8, 0), date(2027, 1, 4))):
+        env.run(moment, page_day)
+        assert "11/12/2026" not in env.past_params
+    assert env.ledger("2026-12-11")["status"] == "unusable"
+    assert env.mcx_state().get("blocked_until", 0) in (0, None)
+

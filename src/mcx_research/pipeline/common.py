@@ -82,6 +82,11 @@ class RunContext:
             self._mcx_session = self.mcx_session_factory()
         return self._mcx_session
 
+    @property
+    def has_mcx_session(self) -> bool:
+        """True once ``mcx_session()`` has built the session (so its warm-up was already made)."""
+        return self._mcx_session is not None
+
     def close_mcx_session(self) -> None:
         """Close the MCX session if this run created one. Never raises."""
         session, self._mcx_session = self._mcx_session, None

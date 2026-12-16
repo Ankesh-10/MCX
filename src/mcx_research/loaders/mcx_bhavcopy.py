@@ -46,6 +46,21 @@ INSTRUMENT = "FUTCOM"
 # Validation reasons that describe ONE date's answer (the catch-up records that date as unusable).
 # html_instead_of_json and not_json describe the server's state instead (the catch-up blocks).
 PER_DATE_REASONS = frozenset({"date_mismatch", "too_few_rows", "missing_columns", "duplicate_contract"})
+# 02-REVIEW WR-R1: a failed envelope that is CLEAN EMPTY (IsSuccess false, no rows, empty or
+# known no-data message) may be how MCX answers a holiday. It is not in PER_DATE_REASONS (those are bad rows) but
+# the catch-up treats it like one date's unusable answer: bounded retry, no cooldown.
+EMPTY_FAILED_REASON = "empty_failed_envelope"
+# 02-REVIEW WR-F1: a failed envelope is a clean empty answer ONLY when its Message is empty or is
+# one of these short "no data" phrases, as the WHOLE message (case-insensitive, trailing full stop
+# allowed). Every other text ("Request Rejected", "Please try after some time", ...) is a refusal
+# and keeps CR-01's hard block. An allow-list, because the real holiday shape was never observed.
+_NO_DATA_MESSAGE_RE = re.compile(
+    r"(?:no (?:data|records?|record\(s\))(?: (?:found|available))?"
+    r"|(?:data|records?) not found"
+    r"|no record\(s\) found)"
+    r"[.]?",
+    re.IGNORECASE,
+)
 
 BHAV_DIV_RE = re.compile(
     r'<div[^>]+id=["\']bhavcopy-data["\'][^>]*>(.*?)</div>', re.DOTALL
@@ -269,6 +284,25 @@ def json_data_rows(obj: object) -> list | None:
     return None
 
 
+def _is_clean_empty_failure(obj: dict, message: str) -> bool:
+    """A failed envelope that looks like an empty answer, not a server error (02-REVIEW WR-R1).
+
+    True only for ``IsSuccess`` exactly ``false`` (not null or a string), a ``Data`` key that holds
+    nothing (null, [] or {}), and a Message that is empty or exactly a known "no data" phrase
+    (``_NO_DATA_MESSAGE_RE``, WR-F1). Anything else stays a ``bad_envelope`` (hard block).
+    """
+    if obj.get("IsSuccess") is not False:
+        return False
+    key = "Data" if "Data" in obj else "data" if "data" in obj else None
+    if key is None:
+        return False
+    data = obj[key]
+    if not (data is None or (isinstance(data, list | dict) and not data)):
+        return False
+    text = message.strip()
+    return not text or _NO_DATA_MESSAGE_RE.fullmatch(text) is not None
+
+
 def parse_past_response(
     body: bytes, *, requested: date, min_rows: int = MIN_FUTCOM_ROWS
 ) -> BhavSnapshot | None:
@@ -276,7 +310,10 @@ def parse_past_response(
 
     Returns None for a valid envelope with no rows (a holiday: no data that day). An envelope
     whose ``IsSuccess`` is present and not ``true`` raises ``bad_envelope`` (a server failure,
-    never a holiday; 02-REVIEW CR-01). Raises
+    never a holiday; 02-REVIEW CR-01), except the clean empty one (``IsSuccess`` false, no rows,
+    Message empty or a known no-data phrase), which raises ``empty_failed_envelope`` (02-REVIEW WR-R1: retried a
+    bounded number of times, never a block). An envelope with no ``IsSuccess`` key and no rows is
+    still a holiday (security note A-11, left as is). Raises
     ``BhavcopyValidationError`` otherwise: ``html_instead_of_json`` and ``not_json`` say the
     server is not answering as expected, the ``PER_DATE_REASONS`` say this one day's rows cannot
     be used. Every FUTCOM row's Date (month first) must equal ``requested``, so a response for
@@ -294,7 +331,12 @@ def parse_past_response(
         raise BhavcopyValidationError("not_json", f"the answer is not valid JSON ({exc})") from exc
     if isinstance(obj, dict) and "IsSuccess" in obj and obj["IsSuccess"] is not True:
         # a failed answer (error, throttling) is never a holiday: the date must stay askable
-        message = str(obj.get("Message", ""))[:200]
+        message = str(obj.get("Message") or "")[:200]
+        if _is_clean_empty_failure(obj, message):
+            raise BhavcopyValidationError(
+                EMPTY_FAILED_REASON,
+                f"MCX answered IsSuccess=false with no rows and no error message (empty or a known no-data phrase): {message!r}",
+            )
         raise BhavcopyValidationError(
             "bad_envelope", f"MCX answered IsSuccess={obj['IsSuccess']!r}: {message}"
         )

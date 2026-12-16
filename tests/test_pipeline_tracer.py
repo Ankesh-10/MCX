@@ -454,5 +454,6 @@ def test_step_result_and_context_shapes():
     assert list(Deps.__dataclass_fields__) == [
         "connect", "session_factory", "guards_factory", "load_watchlist", "clock", "sleep",
         "mcx_session_factory", "raw_root", "network_probe",  # network_probe: plan 02-13
+        "pid_alive",  # IN-F1: injectable liveness check for the stale-run reaper
     ]
     # (the step order itself is tested in tests/test_bhavcopy_step.py::test_steps_order)

@@ -2,14 +2,14 @@
 phase: 02-nightly-futures-and-news-collection
 slug: nightly-futures-and-news-collection
 status: secured
-verdict: OPEN_THREATS
+verdict: SECURED
 threats_total: 55
-threats_closed: 54
+threats_closed: 55
 threats_open: 0
 threats_open_non_blocking: 0
 asvs_level: 1
 block_on: high
-audited: 2026-12-15
+audited: 2026-12-16
 ---
 
 # Phase 2 Security Audit: Nightly futures and news collection
@@ -243,3 +243,26 @@ request) to check the PC was online. It is not in the code and does not use the 
 ## Update 2026-12-15
 
 T-02-32 closed by the CR-01 fix (`IsSuccess` not true raises `bad_envelope`, handled as a block, no ledger row). Advisory A-8 resolved by the CR-02 fix (a past-date 404 is a block, no ledger row). 55/55 threats closed.
+
+## Re-audit 2026-12-16 (State A, after the review fixes and WR-06)
+
+Re-audited by gsd-security-auditor (Sonnet) at HEAD 578ff5f against the current code: **SECURED, 55/55 closed, threats_open 0**. Every evidence line was re-checked (current line numbers in the auditor's report); T-02-32 confirmed closed by running the parser; advisories A-8 and A-9 resolved, A-10 narrowed (feed-host 403/429 cooldown, Google 403 acts like 429). WR-06 (later daily runs continue the catch-up) keeps the MCX DoS controls: 12-per-IST-day hard cap in `acquire`, 10 s spacing, cooldown check before any request, stop on block, no catch-up after a failed or blocked page. T-02-38's wording ("only after a new page fetch") is relaxed by Ankesh's 2026-12-16 decision (02-CONTEXT D-03 amendment). The live scheduled task (registered 2026-12-16) matches T-02-23/24/26: Interactive, RunLevel Limited, no stored password, IgnoreNew, PT1H.
+
+Unregistered flags raised by the re-audit, both now fixed:
+
+| Flag | Severity | Finding | Fix |
+|------|----------|---------|-----|
+| F-1 (= 02-REVIEW CR-R1) | medium | On the WR-06 later-run path the MCX session's warm-up GET was made before `mcx.acquire()`: uncounted, unspaced, outside the reserve (worst case 13 real requests in a day) | FIXED d50e5ad: `acquire()` before building the session, warm-up taken out of the run budget, `session_failed` soft cooldown; tests count the warm-up and prove ≤ 12 real requests per IST day |
+| F-2 | low | A malformed feed URL raised `ValueError` outside the per-item try and crashed the whole feeds step | FIXED 147bd98: `_host_of` returns "" and the item is `error/disallowed_url`; `tests/test_feeds_step_bad_url.py` |
+
+New advisory A-11 (info): an envelope with no `IsSuccess` key and empty `Data` is still treated as a holiday (the Phase 1 spike shape); MCX's real envelope always carries `IsSuccess`. Left as is, noted in `parse_past_response`.
+
+Suite after the fixes: 592 passed, 3 skipped.
+
+## Security Audit 2026-12-16
+
+| Metric | Count |
+|---|---|
+| Threats found | 55 |
+| Closed | 55 |
+| Open | 0 |

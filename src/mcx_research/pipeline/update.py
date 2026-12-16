@@ -38,7 +38,7 @@ from mcx_research.pipeline.common import RunContext, StepResult
 from mcx_research.pipeline.feeds import run_feeds
 from mcx_research.pipeline.news import run_news
 from mcx_research.pipeline.runlog import LOGGER_NAME, configure_logging, now_ist_text, one_line
-from mcx_research.store.runs import finish_run, log_fetch, reap_stale_runs, start_run
+from mcx_research.store.runs import finish_run, log_fetch, pid_alive, reap_stale_runs, start_run
 from mcx_research.store.timeutil import utc_text
 from mcx_research.store.watchlist import sync_seed
 
@@ -171,6 +171,7 @@ class Deps:
     mcx_session_factory: Callable = _default_mcx_session  # () -> warmed-up MCX session
     raw_root: Path | None = None  # None: paths.RAW_DIR, looked up when the MCX step saves a page
     network_probe: Callable[[], bool] | None = None  # None: default_network_probe, looked up at run start
+    pid_alive: Callable[[int], bool] = pid_alive  # liveness of an older run row's process
 
 
 # Source order: mcx -> rss -> google_news (RESEARCH Pattern 5). MCX goes first because its data
@@ -208,6 +209,11 @@ def run_update(started_by: str = "cli", *, deps: Deps | None = None) -> int:
 
     A failing source or a crashing step becomes a fetch_log row with a reason and never stops
     the others. The run row is always closed (finish_run in finally). Returns the exit code.
+
+    Call it only while holding the update lock (main() does), so two updates never overlap. As a
+    second line of defence the stale-run reaper touches only older 'running' rows whose process
+    is gone (stored pid not alive and not this process), so a caller that forgot the lock cannot
+    mark a live run interrupted.
     """
     deps = deps if deps is not None else Deps()
     log = logging.getLogger(LOGGER_NAME)
@@ -219,11 +225,13 @@ def run_update(started_by: str = "cli", *, deps: Deps | None = None) -> int:
     try:
         run_id = start_run(conn, started_by)
 
-        # The run lock is held (main), so any older row still 'running' belongs to a process that
-        # was killed (console closed, power cut). Close it as failed with an "interrupted" note so
-        # the run list never shows a run that never ends. Never stops the run.
+        # An older row still 'running' whose process is gone was killed (console closed, power
+        # cut). Close it as failed with an "interrupted" note so the run list never shows a run
+        # that never ends. Rows whose process is alive are left alone. Never stops the run.
         try:
-            for stale_id, stale_started, stale_pid in reap_stale_runs(conn, run_id):
+            for stale_id, stale_started, stale_pid in reap_stale_runs(
+                conn, run_id, is_alive=deps.pid_alive
+            ):
                 log.info(
                     "run %s (started %s, pid %s) ended without finishing; marked failed (interrupted)",
                     stale_id, stale_started, stale_pid,

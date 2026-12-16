@@ -48,8 +48,9 @@ findings:
   info: 8
   total: 18
   necessity: 0
-status: issues_found
+status: clean
 rereviewed: 2026-12-16
+fixreviewed: 2026-12-16
 ---
 
 # Phase 2: Code Review Report
@@ -322,11 +323,15 @@ else:
 ```
 Make the test factory count a warm-up request through a fake session (as the real one does) and change the later-run tests to expect `count == 5` for the first later run, plus a test that a later run with `left == 3` asks nothing (3 - reserve 2 - warm-up 1 = 0).
 
+**Status:** FIXED 2026-12-16 (commit d50e5ad): `_catchup_one` calls `mcx.acquire()` before `ctx.mcx_session()` when the session is not built (`RunContext.has_mcx_session`), and `run_catchup` takes one request off its budget for the warm-up, so warm-up + past dates <= min(4, left - 2): a later run asks 3 dates, not 4. A failing session build is `session_failed` with the soft cooldown and no past request. The test factory now counts a warm-up request. Tests in `tests/test_bhavcopy_catchup.py`: `test_budget_includes_the_warmup_when_no_session_exists`, `test_later_run_with_stored_snapshot_continues_the_catchup`, `test_later_run_with_three_left_asks_nothing`, `test_later_run_never_exceeds_the_cap_when_the_day_is_nearly_used`, `test_runs_across_a_full_ist_day_never_exceed_twelve_real_requests`, `test_later_run_session_build_failure_is_session_failed_with_a_cooldown`. The old "no warm-up" assertions (`test_later_run_with_stored_snapshot_continues_the_catchup`, `test_day_total_never_exceeds_the_cap_across_runs`, `test_skipped_is_not_failure` in `tests/test_update_isolation.py`) were corrected.
+
 ### WR-R1: CR-01 fix turns an unobserved holiday answer into a repeating hard block that stalls all older gaps
 
 **File:** `src/mcx_research/loaders/mcx_bhavcopy.py:295-300`, `src/mcx_research/pipeline/bhavcopy.py:513-519`
 **Issue:** `parse_past_response` now raises `bad_envelope` for any `IsSuccess` that is not exactly `true`, and `_catchup_one` answers every non-per-date validation reason with `mcx.record_block(...)` (600 s hard cooldown), no ledger row, `keep_going=False`. 02-12-SUMMARY.md says a real holiday answer was never observed and that MCX may answer one as `IsSuccess: false` with `Data: null` (the Phase 1 spike treated that exact shape as "no rows"). If that is how a weekday holiday (Republic Day, Diwali, Christmas: usually one or two inside the 30-day window) is answered, then every run (up to 4 a day) asks that date first among the older gaps, gets `bad_envelope`, starts a hard cooldown, records nothing, and stops. All older gaps behind that date are never reached until the holiday leaves the 30-day window, and each run is reported as `blocked`/partial. The same happens for any other date MCX answers with a failed envelope persistently. CR-01's intent (a failure must not become `no_data`) is right, but "block, never record" has no exit for a permanent answer.
 **Fix:** Give a failed envelope the same bounded retry that WR-01 gave unusable days. When `IsSuccess` is false and `Data` is null or empty and the HTTP status was 200, do not start the hard cooldown; record the date with `record_unusable(..., reason="bad_envelope", attempted_on=today)`, so it is retried after 3 days at most 3 times (`retryable_unusable`) and then given up, and let the run keep going to the next older date only when the previous attempts for that date already exist (or stop for the run as today, but without the cooldown). Keep a block for the cases that are not a clean empty answer (`Data` carrying rows with `IsSuccess` false, an unknown `Message`). Add a test for a repeated `{"IsSuccess": false, "Data": null}` date that checks the older gaps are reached on a later night.
+
+**Status:** FIXED 2026-12-16 (commit d50e5ad): `parse_past_response` raises the new reason `empty_failed_envelope` for a clean empty failure (`IsSuccess` exactly false, a `Data` key holding null/[]/{}, and a Message that is empty or does not read like an error, limit or block). The catch-up records it with `record_unusable(..., attempted_on=today)` (retry after 3 days, 3 attempts at most), starts no cooldown, stops that night's catch-up on the first sighting, and carries on to older dates when the date failed this way before. Error-looking Messages, rows with a failure flag, a missing `Data` key and a null or string `IsSuccess` keep CR-01's `bad_envelope` hard block; CR-01's tests passed unchanged. Security note A-11 (no `IsSuccess` key and empty `Data` is a holiday) is left as is. Tests: `test_parse_past_clean_empty_failed_envelope_is_retryable_not_a_block`, `test_parse_past_server_looking_failed_envelopes_stay_a_block`, `test_server_looking_failed_envelope_still_blocks_and_writes_no_row`, `test_clean_empty_failed_envelope_is_unusable_with_an_attempt_and_no_cooldown`, `test_repeated_clean_empty_failed_date_does_not_stall_older_gaps`.
 
 ### IN-R1: `_live_db_untouched` excuse for a scheduled run is weaker than it looks
 
@@ -363,5 +368,50 @@ Make the test factory count a warm-up request through a fake session (as the rea
 New findings: 1 critical (CR-R1), 1 warning (WR-R1), 4 info (IN-R1 to IN-R4). Open critical or warning findings after this pass: CR-R1 and WR-R1 (the items marked DEFERRED in the first review stay deferred). Overall status: `issues_found`.
 
 _Re-reviewed: 2026-12-16_
+_Reviewer: Claude (gsd-code-reviewer)_
+_Depth: standard (incremental)_
+
+
+## Fix review 2026-12-16
+
+**Depth:** standard. **Diff base:** `git diff 46176be HEAD -- src tests` (commits a57c44c, eeb27d8, 147bd98, c4981bb, 76c41a1, d50e5ad). **Method:** read every changed hunk and the unchanged code it relies on (`RateGuard.acquire`, `FileLock`, `main()` lock order, `mcxdata.session._build_session/_warmup`, `_catchup_one`/`run_catchup` in full), checked the message regex against sample texts, and ran `uv run --frozen pytest -q`: 592 passed, 3 skipped. `data/` and `logs/` were not touched.
+
+**Verdict on the fixes:**
+- CR-R1: correct and complete. The warm-up is counted through `mcx.acquire()` (so it is spaced and counted) before `ctx.mcx_session()` on the later-run path, and `run_catchup` takes one request off the budget, so warm-up + past dates <= min(4, left - 2) and the 12 per IST day cap and the reserve hold. A failing session build is `session_failed` with a soft cooldown and no past request. `_warmup` in mcx-data swallows its own GET errors, so the fallbacks in `_build_session` only run on import/construct failure before any GET: exactly one warm-up GET per session (no hidden 2nd/3rd warm-up). No catch-up after a block: the later-run path returns before asking while `next_allowed_at()` is in the future, and every block path goes through `_stop` (`ctx.mcx_stopped`).
+- WR-R1: works as designed and is bounded (each date recorded `unusable`, retried after 3 days, 3 attempts at most, the first sighting ends the night's catch-up, only a date seen before continues; every request still passes the guard). One classification gap remains (WR-F1).
+- IN-R1..IN-R4, F-2 (`_host_of`), `to_float` overflow, IN-R4 note format: correct. `record_unusable` keeps the first raw file/hash (CASE fills only when NULL), lists later raw files in the note, and the attempts regex still matches the end of the note. No regression found.
+- Reaper: `main()` takes the `FileLock` (OS lock, released on process death) before `run_update`, and `reap_stale_runs` only touches rows with `run_id < current`, `status='running'`, `finished_at IS NULL`. The SQL is an UPDATE that fills `finished_at`, sets the status and appends to the note (nothing deleted, started_at/pid/earlier note kept). It runs inside `try/except` and never stops the run.
+- Tests: the new tests use tmp databases, fake sessions and the network guard in conftest; no network or live DB access found.
+
+### WR-F1: the "clean empty failure" test is a deny-list of error words, so common throttle/block messages are recorded as a retryable unusable date with no cooldown
+
+**File:** `src/mcx_research/loaders/mcx_bhavcopy.py:52-58` (`_ERROR_MESSAGE_RE`), `src/mcx_research/loaders/mcx_bhavcopy.py:282-297` (`_is_clean_empty_failure`), `src/mcx_research/pipeline/bhavcopy.py:534-547`
+**Issue:** An HTTP 200 envelope `{"IsSuccess": false, "Data": null, "Message": "..."}` is classed as a quiet `empty_failed_envelope` unless the Message matches the deny-list. The list misses messages that are plainly refusals. Checked with the actual regex (no match, so classed clean): "Request Rejected" (the standard Akamai block text), "Please try after some time", "Bad Request", "Not Found", "Unable to process your request", "Slow down", "Quota reached". For these the code records the date unusable, starts no cooldown and does not tell the guard, so the next run (up to 4 a day) asks the next older date into a server that is refusing us, and a run whose candidates were all seen before asks up to 3 dates (10 s apart) in one go. It is bounded (12/day cap, 3 attempts per date, one request per run on a first sighting), but it is the exact "rate-limit answer treated as a date's data" case the fix was meant to rule out, and a block signal gets no cooldown. Allow-listing is safer than deny-listing here because the real holiday shape was never observed.
+**Fix:** Invert the test: treat the failure as clean only when the Message is empty/None or matches a short allow-list of "no data" wording; every other text keeps the `bad_envelope` hard block.
+```python
+_NO_DATA_MESSAGE_RE = re.compile(r"no (data|record|trade|bhav)|holiday|not available|no .* found", re.I)
+
+# in _is_clean_empty_failure, replace the last line:
+return not message.strip() or (
+    _NO_DATA_MESSAGE_RE.search(message) is not None and _ERROR_MESSAGE_RE.search(message) is None
+)
+```
+Add a test with "Request Rejected" and "Please try after some time" that expects `bad_envelope` and a block.
+
+**Status: FIXED 2026-12-16 (baf1fdf).** The deny-list `_ERROR_MESSAGE_RE` is removed. `_is_clean_empty_failure` now returns true only for `IsSuccess` exactly false, an empty `Data`, and a Message that is empty/None/whitespace or, as the whole message (case-insensitive, optional trailing full stop), one of: "no data", "no record(s)", "no records", "no record found", "no data found/available", "data not found", "record(s) not found" (`_NO_DATA_MESSAGE_RE`, `fullmatch`). Every other text, including all seven listed above, stays `bad_envelope` (hard block). Tests: `test_parse_past_known_no_data_message_is_clean_empty`, `test_parse_past_any_other_message_stays_a_block` (parametrised over Data null/[]/{}); `CLEAN_EMPTY_FAILED` gained a whitespace Message. No existing test needed changing.
+
+### IN-F1: `reap_stale_runs` is safe only because every current caller holds the run lock; nothing in `run_update` enforces or documents it
+
+**File:** `src/mcx_research/pipeline/update.py:206-232`, `src/mcx_research/store/runs.py:101-134`
+**Issue:** The reaper treats every older `running` row as dead. `main()` does take the lock first and `run_update` has no other caller in `src`, so today a live run cannot be reaped. But `run_update` is a public function (in `__all__`), its docstring does not say "call only under the run lock", and the planned UI "Update all data" button (CLAUDE.md) would be a second caller. A direct `run_update` call without the lock while a scheduled run is active would mark the live run `failed` with an "interrupted" note (the live run's own `finish_run` later overwrites the status, but the note stays and the run list is wrong in between). `fetch_runs.pid` is stored but not used to confirm the owner is gone. Low impact, hence Info.
+**Fix:** Say in the `run_update` docstring that it must run under the update lock, or add a cheap liveness check to the reaper (skip rows whose `pid` is alive and, on Windows, whose process creation time is not later than `started_at`), or call the reaper from `main()` right after the lock is taken instead of from `run_update`.
+
+**Status: FIXED 2026-12-16** (`530b5c6`): `reap_stale_runs` now reaps a row only when its stored pid is not the current process and an injectable liveness check (`pid_alive`: ctypes `OpenProcess` + `GetExitCodeProcess` on Windows, `os.kill(pid, 0)` on POSIX only; unsure means alive) says the process is gone, and `run_update`'s docstring says it must run under the update lock. A pid reused by an unrelated live process leaves its stale row open (conservative by design).
+
+### Fix review summary
+
+New findings: 0 critical, 1 warning (WR-F1), 1 info (IN-F1). Open critical or warning findings: WR-F1 only (the items marked DEFERRED stay deferred: IN-01, IN-02, IN-03, IN-04, IN-06; WR-05 of Phase 1 is out of scope; WR-06 is fixed). Overall status: `issues_found`.
+
+_Fix-reviewed: 2026-12-16_
 _Reviewer: Claude (gsd-code-reviewer)_
 _Depth: standard (incremental)_

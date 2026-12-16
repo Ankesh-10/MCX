@@ -435,9 +435,10 @@ def test_skipped_is_not_failure(tmp_path):
         "SELECT status, reason FROM fetch_log WHERE source = 'mcx_bhavcopy' ORDER BY log_id"
     )
     assert [(r["status"], r["reason"]) for r in mcx] == [("ok", None), ("skipped", "snapshot_stored")]
-    # WR-06 (2026-12-16): the second run asks no page, only 4 more past dates; run 1 asked 4 after the page
+    # WR-06 (2026-12-16): the second run asks no page, only past dates; run 1 asked 4 after the page.
+    # CR-R1: the second run builds a new MCX session, whose warm-up takes one of its 4 requests: 3 dates
     catchup = world.rows("SELECT label FROM fetch_log WHERE source = 'mcx_bhavcopy_catchup' ORDER BY log_id")
-    assert len(catchup) == 8 and len({r["label"] for r in catchup}) == 8
+    assert len(catchup) == 7 and len({r["label"] for r in catchup}) == 7
     assert [url for session in world.mcx_sessions for url in session.gets].count(BHAVCOPY_PAGE_URL) == 1
     assert world.rows("SELECT status FROM fetch_runs ORDER BY run_id") == [{"status": "ok"}] * 2
 

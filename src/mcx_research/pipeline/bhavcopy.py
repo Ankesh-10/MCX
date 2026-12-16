@@ -38,6 +38,7 @@ from mcx_research import paths
 from mcx_research.loaders.guards import MCX_SOFT_COOLDOWN_S
 from mcx_research.loaders.http_fetch import fetch, is_mcx_url
 from mcx_research.loaders.mcx_bhavcopy import (
+    EMPTY_FAILED_REASON,
     PER_DATE_REASONS,
     BhavcopyValidationError,
     parse_page,
@@ -478,8 +479,23 @@ def _catchup_one(ctx: RunContext, day: date, today: date) -> tuple[StepResult, b
     mcx = ctx.guards["mcx"]
     iso = day.isoformat()
     try:
+        if ctx.has_mcx_session:
+            session = ctx.mcx_session()
+        else:
+            # 02-REVIEW CR-R1: building the session makes the real warm-up GET, so count and space
+            # it first, exactly like the page step does; a failed build is a soft cooldown.
+            mcx.acquire()
+            try:
+                session = ctx.mcx_session()
+            except GuardRefused:
+                raise
+            except Exception as exc:
+                mcx.record_block("session_failed", cooldown_s=MCX_SOFT_COOLDOWN_S)
+                return _stop(ctx, _cresult(
+                    day, "error", "session_failed", one_line(f"{type(exc).__name__}: {exc}"),
+                )), False
         fetched = fetch(
-            ctx.mcx_session(),
+            session,
             PAST_URL,
             params={"InstrumentName": PAST_INSTRUMENT, "fromDate": day.strftime(PAST_DATE_FORMAT)},
             headers=PAST_HEADERS,
@@ -515,6 +531,20 @@ def _catchup_one(ctx: RunContext, day: date, today: date) -> tuple[StepResult, b
                 day, "error", exc.reason, one_line(exc.message),
                 http_status=fetched.status, raw_file=raw_file,
             ), False
+        if exc.reason == EMPTY_FAILED_REASON:
+            # 02-REVIEW WR-R1: a clean empty failed answer may be how MCX reports a holiday. No
+            # cooldown: record one bounded attempt (retried after 3 days, 3 attempts at most), so
+            # it cannot stall the older gaps. The first sighting still ends tonight's catch-up; a
+            # date that failed this way before lets the run go on to the next older date.
+            seen_before = iso in unusable_attempts(ctx.conn)
+            record_unusable(
+                ctx.conn, iso, reason=exc.reason, raw_file=raw_file, raw_sha256=raw_sha256,
+                attempted_on=today.isoformat(),
+            )
+            return _cresult(
+                day, "error", exc.reason, one_line(exc.message),
+                http_status=fetched.status, raw_file=raw_file,
+            ), seen_before
         # html_instead_of_json, not_json or anything unknown: the server state is wrong
         mcx.record_block(exc.reason)
         return _stop(ctx, _cresult(
@@ -550,8 +580,9 @@ def run_catchup(ctx: RunContext, today: date) -> list[StepResult]:
 
     Call after the page step stored a new snapshot, or on a later run of a day whose snapshot is
     already stored (WR-06, 2026-12-16). Whatever the run, at most
-    min(CATCHUP_MAX_PER_RUN, requests left today - CATCHUP_RESERVE) past dates are asked, each
-    once, through the shared guard. A holiday answer (no rows) is remembered and the next date
+    min(CATCHUP_MAX_PER_RUN, requests left today - CATCHUP_RESERVE) MCX requests are sent, each
+    once, through the shared guard; when this run has no MCX session yet, its warm-up is one of
+    them (02-REVIEW CR-R1). A holiday answer (no rows) is remembered and the next date
     is tried. Any block (403, 404, a failed envelope), an error or an unusable answer stops the
     catch-up for the run; an unusable date is asked again later (``retryable_unusable``).
     """
@@ -570,6 +601,11 @@ def run_catchup(ctx: RunContext, today: date) -> list[StepResult]:
 
     left = mcx.remaining_today()
     budget = CATCHUP_MAX_PER_RUN if left is None else min(CATCHUP_MAX_PER_RUN, left - CATCHUP_RESERVE)
+    if not ctx.has_mcx_session:
+        # 02-REVIEW CR-R1: the session is built on the first past request, and that is a real,
+        # counted warm-up GET. It comes out of this run's budget, so warm-up + past dates never
+        # exceed it (nor the reserve arithmetic of the daily cap).
+        budget -= 1
     if not candidates or budget <= 0:
         if not candidates:
             if old_note is None:
