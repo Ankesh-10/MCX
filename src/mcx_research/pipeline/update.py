@@ -38,7 +38,7 @@ from mcx_research.pipeline.common import RunContext, StepResult
 from mcx_research.pipeline.feeds import run_feeds
 from mcx_research.pipeline.news import run_news
 from mcx_research.pipeline.runlog import LOGGER_NAME, configure_logging, now_ist_text, one_line
-from mcx_research.store.runs import finish_run, log_fetch, start_run
+from mcx_research.store.runs import finish_run, log_fetch, reap_stale_runs, start_run
 from mcx_research.store.timeutil import utc_text
 from mcx_research.store.watchlist import sync_seed
 
@@ -218,6 +218,18 @@ def run_update(started_by: str = "cli", *, deps: Deps | None = None) -> int:
     status = "failed"
     try:
         run_id = start_run(conn, started_by)
+
+        # The run lock is held (main), so any older row still 'running' belongs to a process that
+        # was killed (console closed, power cut). Close it as failed with an "interrupted" note so
+        # the run list never shows a run that never ends. Never stops the run.
+        try:
+            for stale_id, stale_started, stale_pid in reap_stale_runs(conn, run_id):
+                log.info(
+                    "run %s (started %s, pid %s) ended without finishing; marked failed (interrupted)",
+                    stale_id, stale_started, stale_pid,
+                )
+        except Exception:
+            log.exception("could not close stale run rows")
 
         # No source is asked before the network is up (a run right after wake often starts
         # offline). Offline after the deadline: one "network" row says why, nothing else is

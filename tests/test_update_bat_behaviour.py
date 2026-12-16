@@ -79,8 +79,12 @@ def test_python_exit_code_and_arguments_reach_the_caller(tmp_path, code):
     stub = _stub_module(folder, code)
     done = _run(folder, "--started-by", "scheduler", env_extra={"PYTHONPATH": str(stub)})
     log_path = folder / "logs" / "update.log"
-    if not log_path.exists() or "stub update" not in log_path.read_text(encoding="utf-8", errors="replace"):
-        pytest.skip(f"cloned launcher could not run the stub here: {done.stdout!r} {done.stderr!r}")
+    # The only skip is the _fake_venv precondition above. From here a launcher that does not run the
+    # stub, forward its output or hand back its exit code is a failure (02-REVIEW IN-R2).
+    log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+    assert "stub update" in log, (
+        f"update.bat did not log the stub's output: exit={done.returncode} "
+        f"stdout={done.stdout!r} stderr={done.stderr!r} log={log!r}"
+    )
     assert done.returncode == code
-    log = log_path.read_text(encoding="utf-8", errors="replace")
     assert "stub update args=--started-by scheduler" in log  # argument forwarding + output redirected to the log

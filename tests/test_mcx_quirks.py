@@ -10,6 +10,8 @@ from mcx_research.loaders.mcx_quirks import (
     is_traded,
     location_changes,
     parse_bhavcopy_date,
+    to_float,
+    to_int,
 )
 
 # 2026-12-11T19:00:00Z and 2026-12-11T18:29:59Z in milliseconds since the epoch.
@@ -67,3 +69,21 @@ def test_location_changes():
     assert location_changes([]) == []
     assert location_changes([("2019-02-28", "MUMBAI")]) == []
     assert location_changes(list(reversed(rows))) == expected
+
+
+def test_to_float_and_to_int_blank_overflow_and_non_finite():
+    """02-REVIEW IN-R3: a huge JSON integer or "1e999" is blank, never an OverflowError."""
+    huge = 10**400  # a valid JSON integer; float(huge) raises OverflowError
+    assert to_float(huge) is None
+    assert to_int(huge) is None
+    assert to_int(-huge) is None
+    for text in ("1e999", "-1e999", "inf", "nan", float("inf"), float("nan")):
+        assert to_float(text) is None
+        assert to_int(text) is None
+    # ordinary values still read
+    assert to_int(" 3519 ") == 3519
+    assert to_int("1,234") == 1234
+    assert to_int(7.0) == 7
+    assert to_int(7.5) is None
+    assert to_int(True) is None
+    assert to_int("-") is None

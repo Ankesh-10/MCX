@@ -11,8 +11,10 @@ Research tool for personal use, not investment advice.
 import inspect
 import ipaddress
 import os
+import re
 import socket
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -245,16 +247,89 @@ def _stat_triplet(path: Path):
 _LIVE_UPDATE_LOG = _LIVE_LOGS_DIR / "update.log"
 
 
-def _scheduled_run_since(offset: int) -> bool:
-    """True when logs/update.log gained an ``update start ... started_by=scheduler`` line after
-    ``offset``. Only update.bat writes that file (stdout redirect), never a test process."""
+# one start line: "=== update start 2026-12-16 11:00:36 IST started_by=scheduler pid=34528 ==="
+_SCHEDULER_START = re.compile(
+    rb"update start (?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?)[^\n]*?started_by=scheduler"
+    rb"(?:[^\n]*?pid=(?P<pid>\d+))?"
+)
+_ANY_START = re.compile(
+    rb"update start (?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?)[^\n]*?started_by=(?P<by>\w+)"
+    rb"(?:[^\n]*?pid=(?P<pid>\d+))?"
+)
+_ACTIVE_RUN_MAX_AGE = timedelta(hours=6)  # a run older than this without an end line is a dead run
+
+
+def _log_time(raw: bytes) -> datetime | None:
+    """The local time in an ``update start`` line (the log is written in the PC's IST time)."""
+    text = raw.decode("ascii", "replace")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _scheduled_run_since(offset: int, since: datetime | None = None) -> bool:
+    """True when logs/update.log gained one ``update start ... started_by=scheduler`` line after
+    ``offset`` (and, when ``since`` is given and the line's time is readable, stamped at or after
+    ``since``, the session start). Only update.bat writes that file (stdout redirect), never a
+    test process. Both words must sit on the same line (02-REVIEW IN-R1)."""
     try:
         with open(_LIVE_UPDATE_LOG, "rb") as handle:
             handle.seek(offset)
             tail = handle.read()
     except OSError:
         return False
-    return b"update start" in tail and b"started_by=scheduler" in tail
+    for match in _SCHEDULER_START.finditer(tail):
+        stamp = _log_time(match.group("ts"))
+        if since is None or stamp is None or stamp >= since.replace(microsecond=0) - timedelta(minutes=1):
+            return True
+    return False
+
+
+def _pid_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        import subprocess
+
+        try:
+            done = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
+                capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return f'"{pid}"' in done.stdout
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _scheduled_run_active(offset: int, now: datetime | None = None, pid_alive=_pid_alive) -> bool:
+    """True when the last ``update start`` line before ``offset`` is a scheduler run that has no
+    ``update end`` line yet, began within the last few hours and whose process still exists: a run
+    that started before the session but may still write the database during it. A start line
+    with no end line from a run that died (a stale line) does not count."""
+    try:
+        with open(_LIVE_UPDATE_LOG, "rb") as handle:
+            handle.seek(max(0, offset - 262_144))
+            head = handle.read(offset - handle.tell()) if offset else b""
+    except OSError:
+        return False
+    starts = list(_ANY_START.finditer(head))
+    if not starts:
+        return False
+    last = starts[-1]
+    if last.group("by") != b"scheduler" or b"update end" in head[last.end():]:
+        return False
+    stamp = _log_time(last.group("ts"))
+    now = now or datetime.now()
+    if stamp is None or not timedelta(0) <= now - stamp <= _ACTIVE_RUN_MAX_AGE:
+        return False
+    pid = last.group("pid")
+    return bool(pid) and pid_alive(int(pid))
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -267,9 +342,11 @@ def _live_db_untouched():
     wal = _LIVE_DB.with_name(_LIVE_DB.name + "-wal")
     before = (_stat_triplet(_LIVE_DB), _stat_triplet(wal))
     log_offset = _stat_triplet(_LIVE_UPDATE_LOG)[1]
+    session_start = datetime.now()
+    active_at_start = _scheduled_run_active(log_offset, session_start)
     yield
     after = (_stat_triplet(_LIVE_DB), _stat_triplet(wal))
-    if before != after and _scheduled_run_since(log_offset):
+    if before != after and (active_at_start or _scheduled_run_since(log_offset, session_start)):
         import warnings
 
         warnings.warn(

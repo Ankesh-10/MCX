@@ -92,7 +92,10 @@ def to_float(value: object) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, int | float):
-        number = float(value)
+        try:
+            number = float(value)
+        except OverflowError:  # a JSON integer with hundreds of digits
+            return None
     elif isinstance(value, str):
         cleaned = value.replace(",", "").strip()
         if not cleaned or cleaned == "-":
@@ -110,7 +113,7 @@ def to_float(value: object) -> float | None:
 def to_int(value: object) -> int | None:
     """An int from a number or text such as " 3519 " or "1,234"; None when not a whole number."""
     number = to_float(value)
-    if number is None or number in (float("inf"), float("-inf")) or number != int(number):
+    if number is None or number != int(number):  # to_float already blanks NaN, inf and overflow
         return None
     return int(number)
 

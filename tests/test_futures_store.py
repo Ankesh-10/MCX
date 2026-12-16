@@ -16,6 +16,7 @@ from mcx_research.pipeline.rawstore import save_gz
 from mcx_research.store.futures import (
     latest_trade_date,
     near_month,
+    record_unusable,
     stored_days,
     store_snapshot,
 )
@@ -245,3 +246,40 @@ def test_migration_005_header():
     assert "never edited" in header
     assert "Additive statements only" in header
     assert "D-10" in header
+
+
+def _ledger(conn, day="2026-12-11"):
+    return conn.execute(
+        "SELECT status, raw_file, raw_sha256, note FROM mcx_bhavcopy_days WHERE trade_date = ?", (day,)
+    ).fetchone()
+
+
+def test_retried_unusable_date_keeps_its_first_raw_file(tmp_db):
+    """02-REVIEW IN-R4: a repeat failure never drops the reference to the earlier raw file."""
+    record_unusable(tmp_db, DAY, reason="too_few_rows", raw_file="first.gz", raw_sha256="1" * 64,
+                    attempted_on="2026-12-15")
+    record_unusable(tmp_db, DAY, reason="bad_value", raw_file="second.gz", raw_sha256="2" * 64,
+                    attempted_on="2026-12-18")
+    record_unusable(tmp_db, DAY, reason="bad_value", raw_file="third.gz", raw_sha256="3" * 64,
+                    attempted_on="2026-12-21")
+    # the same file again is not listed twice
+    record_unusable(tmp_db, DAY, reason="bad_value", raw_file="third.gz", raw_sha256="3" * 64,
+                    attempted_on="2026-12-24")
+    row = _ledger(tmp_db)
+    assert (row["raw_file"], row["raw_sha256"]) == ("first.gz", "1" * 64)
+    assert row["note"] == "bad_value; later raw files: second.gz, third.gz; attempts=4; last=2026-12-24"
+
+
+def test_retried_unusable_date_fills_a_missing_raw_file(tmp_db):
+    """No file on the first attempt: the first later file becomes the ledger's raw file."""
+    record_unusable(tmp_db, DAY, reason="http_404", raw_file=None, raw_sha256=None, attempted_on="2026-12-15")
+    record_unusable(tmp_db, DAY, reason="too_few_rows", raw_file="second.gz", raw_sha256="2" * 64,
+                    attempted_on="2026-12-18")
+    row = _ledger(tmp_db)
+    assert (row["raw_file"], row["raw_sha256"]) == ("second.gz", "2" * 64)
+    assert row["note"] == "too_few_rows; attempts=2; last=2026-12-18"
+    # a retry with no file at all keeps what is stored
+    record_unusable(tmp_db, DAY, reason="http_404", raw_file=None, raw_sha256=None, attempted_on="2026-12-21")
+    row = _ledger(tmp_db)
+    assert (row["raw_file"], row["raw_sha256"]) == ("second.gz", "2" * 64)
+    assert row["note"] == "http_404; attempts=3; last=2026-12-21"

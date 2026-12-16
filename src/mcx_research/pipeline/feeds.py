@@ -46,6 +46,15 @@ def _fetch_failure(fetched) -> tuple[str, str] | None:
     return None
 
 
+def _host_of(url: str) -> str:
+    """The host of ``url``, or "" when it has none or cannot be parsed (``https://[::1`` raises
+    ValueError). A bad seed URL is then caught by check_feed_url as that one item's error."""
+    try:
+        return urlsplit(url).hostname or ""
+    except ValueError:
+        return ""
+
+
 def is_server_refusal(status: int | None) -> bool:
     """403 or 429: the host is refusing us, so back off (02-REVIEW WR-07)."""
     return status in (403, 429)
@@ -95,7 +104,7 @@ def _run_item(
     result.http_status = fetched.status
 
     if is_server_refusal(fetched.status):
-        host = urlsplit(url).hostname or ""
+        host = _host_of(url)
         if host_guard is not None:
             host_guard.record_block(f"HTTP {fetched.status} from {host}")
         result.status, result.reason = "blocked", f"http_{fetched.status}"
@@ -155,7 +164,7 @@ def run_feeds(ctx: RunContext) -> list[StepResult]:
     for item in enabled_items(ctx.conn, "feed"):
         name = item.item_key.split(":", 1)[-1]
         url = str(item.params.get("url") or "")
-        host = (urlsplit(url).hostname or "") if url else ""
+        host = _host_of(url)
         started = time.monotonic()
         try:
             if host in refused_hosts:

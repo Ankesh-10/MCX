@@ -144,8 +144,12 @@ def record_no_data(
 _ATTEMPTS_NOTE = re.compile(r"; attempts=(\d+); last=(\d{4}-\d{2}-\d{2})$")
 
 
-def _unusable_note(reason: str, attempts: int, attempted_on: str) -> str:
-    return f"{reason}; attempts={attempts}; last={attempted_on}"
+_LATER_RAW_NOTE = re.compile(r"; later raw files: (.*?); attempts=\d+; last=\d{4}-\d{2}-\d{2}$")
+
+
+def _unusable_note(reason: str, attempts: int, attempted_on: str, later_raw: list[str] | None = None) -> str:
+    raw_part = f"; later raw files: {', '.join(later_raw)}" if later_raw else ""
+    return f"{reason}{raw_part}; attempts={attempts}; last={attempted_on}"
 
 
 def record_unusable(
@@ -161,8 +165,10 @@ def record_unusable(
 
     With ``attempted_on`` (an ISO date) the note also counts attempts
     (``"<reason>; attempts=N; last=<date>"``) and a repeat call for a day that is already
-    unusable counts one more attempt and keeps the newest raw file, so the catch-up can ask
-    again a few times (02-REVIEW WR-01, ``unusable_attempts``). Without it the row is only
+    unusable counts one more attempt, so the catch-up can ask again a few times (02-REVIEW
+    WR-01, ``unusable_attempts``). The first raw_file and raw_sha256 stay; the raw files of
+    later attempts are listed in the note ("later raw files: ...") so the ledger still points
+    at every archived answer (02-REVIEW IN-R4). Without it the row is only
     inserted, never changed. A stored or no_data day is never touched. raw_file and raw_sha256
     may be None. A later real snapshot for the day upgrades the row to stored. Returns True when
     a row was added or an attempt was counted.
@@ -174,7 +180,7 @@ def record_unusable(
     conn.execute("BEGIN IMMEDIATE")
     try:
         row = conn.execute(
-            "SELECT status, note FROM mcx_bhavcopy_days WHERE trade_date = ?", (trade_date,)
+            "SELECT status, note, raw_file FROM mcx_bhavcopy_days WHERE trade_date = ?", (trade_date,)
         ).fetchone()
         if row is None:
             conn.execute(
@@ -187,10 +193,19 @@ def record_unusable(
         elif row[0] == "unusable":
             match = _ATTEMPTS_NOTE.search(row[1] or "")
             attempts = int(match.group(1)) + 1 if match else 2
+            stored_raw = row[2]
+            prior = _LATER_RAW_NOTE.search(row[1] or "")
+            later_raw = [name for name in prior.group(1).split(", ") if name] if prior else []
+            kept_raw = stored_raw if stored_raw is not None else raw_file
+            if raw_file is not None and raw_file != kept_raw and raw_file not in later_raw:
+                later_raw.append(raw_file)
+            # the first raw file and its hash are provenance: filled when still blank, never replaced
             conn.execute(
-                "UPDATE mcx_bhavcopy_days SET note = ?, raw_file = ?, raw_sha256 = ? "
+                "UPDATE mcx_bhavcopy_days SET note = ?, "
+                "raw_file = CASE WHEN raw_file IS NULL THEN ? ELSE raw_file END, "
+                "raw_sha256 = CASE WHEN raw_file IS NULL THEN ? ELSE raw_sha256 END "
                 "WHERE trade_date = ? AND status = 'unusable'",
-                (_unusable_note(reason, attempts, attempted_on), raw_file, raw_sha256, trade_date),
+                (_unusable_note(reason, attempts, attempted_on, later_raw), raw_file, raw_sha256, trade_date),
             )
             changed = True
         else:

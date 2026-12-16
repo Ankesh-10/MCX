@@ -17,6 +17,7 @@ from mcx_research.pipeline.runlog import one_line
 from mcx_research.store.timeutil import utc_text
 
 MESSAGE_LIMIT = 300
+_REAPED_NOTE = "interrupted: process ended without finishing (reaped by run {run})"
 
 
 def start_run(
@@ -95,3 +96,39 @@ def finish_run(conn: sqlite3.Connection, run_id: int, status: str, *, now: datet
         "UPDATE fetch_runs SET finished_at = ?, status = ? WHERE run_id = ?",
         (utc_text(now), status, run_id),
     )
+
+
+def reap_stale_runs(
+    conn: sqlite3.Connection, current_run_id: int, *, now: datetime | None = None
+) -> list[tuple[int, str, int | None]]:
+    """Close every older run row a killed process left at status 'running' with no finished_at.
+
+    Call it only while holding the run lock, so no live run can be touched. The row becomes
+    'failed' (the fetch_runs CHECK allows only running, ok, partial and failed; widening it would
+    mean rebuilding the table, which the additive-only migration rule forbids) with finished_at
+    set to now and a note saying why. started_at, pid and any earlier note are kept. The current
+    run's own row and any newer row are never changed. Returns (run_id, started_at, pid) of each
+    reaped run.
+    """
+    at = utc_text(now)
+    reaped: list[tuple[int, str, int | None]] = []
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        stale = conn.execute(
+            "SELECT run_id, started_at, pid FROM fetch_runs "
+            "WHERE status = 'running' AND finished_at IS NULL AND run_id < ? ORDER BY run_id",
+            (current_run_id,),
+        ).fetchall()
+        for run_id, started_at, pid in stale:
+            conn.execute(
+                "UPDATE fetch_runs SET status = 'failed', finished_at = ?, "
+                "note = CASE WHEN note IS NULL OR note = '' THEN ? ELSE note || '; ' || ? END "
+                "WHERE run_id = ? AND status = 'running' AND finished_at IS NULL",
+                (at, _REAPED_NOTE.format(run=current_run_id), _REAPED_NOTE.format(run=current_run_id), run_id),
+            )
+            reaped.append((int(run_id), str(started_at), pid))
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return reaped

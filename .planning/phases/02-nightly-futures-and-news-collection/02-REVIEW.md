@@ -334,23 +334,29 @@ Make the test factory count a warm-up request through a fake session (as the rea
 **Issue:** `_scheduled_run_since` tests `b"update start" in tail and b"started_by=scheduler" in tail` as two independent substring checks, so a tail with a manual `started_by=cli` start line and any other `started_by=scheduler` text matches. A scheduled run that began before the pytest session (its start line is before the saved offset) and writes the database during the session is not excused, so the false failure the fix targets can still occur. Conversely, a real test that reached the live database during an overlapping scheduled run is now only a warning.
 **Fix:** Match one line with a regex such as `rb"update start[^\n]*started_by=scheduler"`, and also look at the last start line before the offset together with its end line (`update end`) to see whether that run was still active.
 
+**Status: FIXED 2026-12-16** (`eeb27d8`): `_scheduled_run_since` matches one `update start ... started_by=scheduler` line after the session start, and a new `_scheduled_run_active` also excuses a scheduler run that began before the session and is still running (last start line has no end line, started within 6 h, process alive). A stale start line from a dead run (the 11:00 line in the live log) does not excuse anything. Tests: `tests/test_scheduler_guard.py`.
+
 ### IN-R2: A broken stand-in venv turns into a skip in the update.bat test
 
 **File:** `tests/test_update_bat_behaviour.py:80-83`
 **Issue:** `test_python_exit_code_and_arguments_reach_the_caller` calls `pytest.skip` when the stub line is missing from the log. If `update.bat` stops forwarding output or the exit code reaches the log wrongly, the test skips instead of failing, so the guarantee Task Scheduler relies on is only tested where the cloned launcher happens to work.
 **Fix:** Skip only on the `_fake_venv` precondition; if the log exists but lacks the stub line, fail with the captured output.
 
+**Status: FIXED 2026-12-16** (`eeb27d8`): the only skip left is the `_fake_venv` precondition; a missing stub line in the log now fails the test with the captured stdout, stderr and log.
+
 ### IN-R3: Dead code left after the `to_float` change, and an unguarded huge-integer path
 
 **File:** `src/mcx_research/loaders/mcx_quirks.py:96-118`
 **Issue:** `to_float` never returns infinity now, so the `number in (float("inf"), float("-inf"))` test in `to_int` is dead. `float(value)` for a Python int with hundreds of digits (valid JSON) still raises `OverflowError` out of `to_float` (the string branch is guarded by the `ValueError` handler, the int branch is not); the catch-up would report it as a `parse_error` block for that night.
 **Fix:** Drop the dead comparison and catch `OverflowError` in the numeric branch (`try: number = float(value) except OverflowError: return None`).
+**Status:** FIXED 2026-12-16 (commit a57c44c): `to_float` catches `OverflowError` in the numeric branch and `to_int` lost the dead infinity test; a huge integer is blank. Test in `tests/test_mcx_quirks.py`.
 
 ### IN-R4: A retried unusable date drops the reference to its earlier raw file
 
 **File:** `src/mcx_research/store/futures.py:189-194`
 **Issue:** On a repeat failure `record_unusable` overwrites `raw_file` and `raw_sha256` with the newest answer. The earlier raw file stays on disk, but nothing in the ledger points to it any more. No stored data is lost, but the raw archive can no longer be traced from the ledger for the first failure.
 **Fix:** Keep the first raw file (update only when `raw_file` is currently NULL), or append the earlier name to the note.
+**Status:** FIXED 2026-12-16 (commit c4981bb): the first `raw_file`/`raw_sha256` stay (filled only when blank); the raw files of later attempts are listed in the note as `later raw files: ...`. Tests in `tests/test_futures_store.py`.
 
 ### Re-review summary
 
