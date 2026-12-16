@@ -2,7 +2,10 @@
 
 For one feed item: check the seed URL, fetch through the shared fetcher (rss guard before every
 hop, redirects only to official https hosts), classify the response BEFORE parsing, parse, then
-store each announcement once. Every outcome, good or bad, comes back as a StepResult with a
+store each announcement once. A 403 or 429 from a host starts that host's own cooldown
+(a persisted per-host guard ``rss:<host>``) and the host's other feeds are not asked again this
+run; the other hosts go on (02-REVIEW WR-07). A 5xx stays an error for that one feed: it is
+usually passing, and stopping the host's other feeds would break UPD-03 isolation. Every outcome, good or bad, comes back as a StepResult with a
 reason code and a one-line message; nothing here raises to the caller for a single bad feed.
 
 Research tool for personal use, not investment advice.
@@ -11,9 +14,10 @@ Research tool for personal use, not investment advice.
 from __future__ import annotations
 
 import time
+from urllib.parse import urlsplit
 
 from mcx_research.loaders.http_fetch import fetch
-from mcx_research.loaders.rate_guard import GuardRefused
+from mcx_research.loaders.rate_guard import GuardRefused, RateGuard
 from mcx_research.loaders.rss_feeds import FeedLanguageError, check_feed_url, classify_feed, parse_feed
 from mcx_research.pipeline.common import RunContext, StepResult
 from mcx_research.pipeline.runlog import one_line
@@ -42,7 +46,28 @@ def _fetch_failure(fetched) -> tuple[str, str] | None:
     return None
 
 
-def _run_item(ctx: RunContext, item: WatchItem, name: str) -> StepResult:
+def is_server_refusal(status: int | None) -> bool:
+    """403 or 429: the host is refusing us, so back off (02-REVIEW WR-07)."""
+    return status in (403, 429)
+
+
+def _host_guard(ctx: RunContext, host: str) -> RateGuard | None:
+    """A per-host block guard next to the shared rss guard, or None when the rss guard has no
+    state file (a test double). No spacing or cap of its own: it only holds a host's cooldown."""
+    rss = ctx.guards["rss"]
+    state_path = getattr(rss, "state_path", None)
+    if state_path is None or not host:
+        return None
+    return RateGuard(
+        state_path, f"rss:{host}", min_interval_s=0,
+        block_cooldown_s=getattr(rss, "block_cooldown_s", 300), clock=ctx.clock,
+        sleep=lambda _s: None,
+    )
+
+
+def _run_item(
+    ctx: RunContext, item: WatchItem, name: str, host_guard: RateGuard | None = None
+) -> StepResult:
     url = str(item.params.get("url") or "")
     result = StepResult(source=name, status="ok", item_id=item.item_id, label=url)
 
@@ -51,6 +76,13 @@ def _run_item(ctx: RunContext, item: WatchItem, name: str) -> StepResult:
         result.message = "feed URL is not https on an official host; not requested"
         return result
 
+    rss_acquire = ctx.guards["rss"].acquire
+
+    def before_request() -> None:
+        if host_guard is not None:
+            host_guard.acquire()  # refuses while this host is cooling down
+        rss_acquire()
+
     fetched = fetch(
         ctx.session,
         url,
@@ -58,9 +90,17 @@ def _run_item(ctx: RunContext, item: WatchItem, name: str) -> StepResult:
         timeout=FETCH_TIMEOUT_S,
         allowed=check_feed_url,
         max_hops=MAX_HOPS,
-        before_request=ctx.guards["rss"].acquire,
+        before_request=before_request,
     )
     result.http_status = fetched.status
+
+    if is_server_refusal(fetched.status):
+        host = urlsplit(url).hostname or ""
+        if host_guard is not None:
+            host_guard.record_block(f"HTTP {fetched.status} from {host}")
+        result.status, result.reason = "blocked", f"http_{fetched.status}"
+        result.message = f"{host} answered HTTP {fetched.status}; cooling down, its other feeds wait"
+        return result
 
     failure = _fetch_failure(fetched)
     if failure is not None:
@@ -110,11 +150,26 @@ def _run_item(ctx: RunContext, item: WatchItem, name: str) -> StepResult:
 def run_feeds(ctx: RunContext) -> list[StepResult]:
     """Run every enabled feed item; one StepResult per item, in watchlist order."""
     results: list[StepResult] = []
+    host_guards: dict[str, RateGuard | None] = {}
+    refused_hosts: dict[str, str] = {}  # host -> reason it refused earlier in this run
     for item in enabled_items(ctx.conn, "feed"):
         name = item.item_key.split(":", 1)[-1]
+        url = str(item.params.get("url") or "")
+        host = (urlsplit(url).hostname or "") if url else ""
         started = time.monotonic()
         try:
-            result = _run_item(ctx, item, name)
+            if host in refused_hosts:
+                result = StepResult(
+                    source=name, status="blocked", reason=f"stopped_after_{refused_hosts[host]}",
+                    message=f"{host} refused earlier in this run; not requested",
+                    item_id=item.item_id, label=url,
+                )
+            else:
+                if host not in host_guards:
+                    host_guards[host] = _host_guard(ctx, host)
+                result = _run_item(ctx, item, name, host_guards[host])
+                if result.status == "blocked" and is_server_refusal(result.http_status):
+                    refused_hosts[host] = result.reason or "refusal"
         except GuardRefused as exc:
             result = StepResult(
                 source=name, status="blocked", reason="guard_refused", message=one_line(exc),

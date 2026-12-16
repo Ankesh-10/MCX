@@ -63,7 +63,14 @@ STARTED_BY_CHOICES = ("cli", "scheduler", "ui")
 USER_AGENT = "mcx-research/0.2 (personal research tool)"
 
 # The run-start network wait (RESEARCH Pattern 5): probe every 15 s for up to 300 s.
-NETWORK_PROBE_ADDRESS = ("news.google.com", 443)
+# Several independent hosts (02-REVIEW WR-03): one name failing to resolve or being filtered must
+# not stop the whole run. Bare TCP connects to hosts the run uses anyway; MCX is never probed.
+NETWORK_PROBE_ADDRESSES = (
+    ("news.google.com", 443),
+    ("www.rbi.org.in", 443),
+    ("www.sebi.gov.in", 443),
+)
+NETWORK_PROBE_ADDRESS = NETWORK_PROBE_ADDRESSES[0]
 NETWORK_PROBE_TIMEOUT_S = 5
 NETWORK_DEADLINE_S = 300.0
 NETWORK_INTERVAL_S = 15.0
@@ -97,25 +104,33 @@ def _default_mcx_session():
 
     Creating it makes the warm-up GET, so the MCX step calls guards["mcx"].acquire() first.
     """
-    from mcxdata.session import get_session
+    from mcxdata.session import get_session, reset_session
 
+    # mcxdata caches one session per process and the run closes its session at the end, so a
+    # second run in the same process (the Phase 4 update button) would get a closed session.
+    # Dropping the cache first gives every run its own session and warm-up (02-REVIEW WR-05).
+    reset_session()
     session, _kind = get_session()
+    reset_session()
     return session
 
 
 def default_network_probe() -> bool:
-    """True when a TCP connection to news.google.com:443 opens. A bare connect: no HTTP request
-    is sent and MCX is never contacted. Looked up through the module globals when a run starts,
-    so the test suite can replace it."""
-    try:
-        connection = socket.create_connection(NETWORK_PROBE_ADDRESS, timeout=NETWORK_PROBE_TIMEOUT_S)
-    except OSError:
-        return False
-    try:
-        connection.close()
-    except OSError:
-        pass
-    return True
+    """True when a TCP connection to any of NETWORK_PROBE_ADDRESSES opens, tried in order.
+
+    A bare connect: no HTTP request is sent and MCX is never contacted. Looked up through the
+    module globals when a run starts, so the test suite can replace it."""
+    for address in NETWORK_PROBE_ADDRESSES:
+        try:
+            connection = socket.create_connection(address, timeout=NETWORK_PROBE_TIMEOUT_S)
+        except OSError:
+            continue
+        try:
+            connection.close()
+        except OSError:
+            pass
+        return True
+    return False
 
 
 def wait_for_network(
@@ -234,15 +249,23 @@ def run_update(started_by: str = "cli", *, deps: Deps | None = None) -> int:
         def record(result: StepResult, started_at: str, started: float) -> None:
             if result.duration_ms is None:
                 result.duration_ms = int((time.monotonic() - started) * 1000)
-            results.append(result)
-            log_fetch(
-                conn, run_id, source=result.source, item_id=result.item_id, label=result.label,
-                started_at=started_at, duration_ms=result.duration_ms, status=result.status,
-                reason=result.reason, message=result.message, http_status=result.http_status,
-                rows_fetched=result.rows_fetched, rows_new=result.rows_new,
-                rows_changed=result.rows_changed, min_date=result.min_date,
-                max_date=result.max_date, raw_file=result.raw_file,
-            )
+            results.append(result)  # authoritative for the run status, logged or not
+            try:
+                log_fetch(
+                    conn, run_id, source=result.source, item_id=result.item_id, label=result.label,
+                    started_at=started_at, duration_ms=result.duration_ms, status=result.status,
+                    reason=result.reason, message=result.message, http_status=result.http_status,
+                    rows_fetched=result.rows_fetched, rows_new=result.rows_new,
+                    rows_changed=result.rows_changed, min_date=result.min_date,
+                    max_date=result.max_date, raw_file=result.raw_file,
+                )
+            except Exception:
+                # a busy or full database while logging one result must not stop the other
+                # steps (02-REVIEW WR-04); the run log file still has it
+                log.exception(
+                    "could not write the fetch_log row for %s (%s %s)",
+                    result.source, result.status, result.reason or "",
+                )
 
         # D-06: the TOML seed is copied into the database before any step. A broken seed file
         # must not stop the run: log it and carry on with what the database already holds.

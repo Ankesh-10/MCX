@@ -321,7 +321,7 @@ def _run(ctx: RunContext) -> StepResult:
             "ok", "no_new_date",
             f"page still shows {snapshot.trade_date}, already stored (latest stored {latest})",
             http_status=fetched.status, rows_fetched=snapshot.futcom_count,
-            rows_new=report.inserted, rows_changed=report.revised,
+            rows_new=report.inserted, rows_changed=report.revised + report.filled,
             min_date=snapshot.trade_date, max_date=snapshot.trade_date, raw_file=raw_file,
         )
 
@@ -339,7 +339,7 @@ def _run(ctx: RunContext) -> StepResult:
     return _result(
         "ok", None, "; ".join(parts) or None,
         http_status=fetched.status, rows_fetched=snapshot.futcom_count,
-        rows_new=report.inserted, rows_changed=report.revised,
+        rows_new=report.inserted, rows_changed=report.revised + report.filled,
         min_date=snapshot.trade_date, max_date=snapshot.trade_date, raw_file=raw_file,
     )
 
@@ -525,7 +525,7 @@ def _catchup_one(ctx: RunContext, day: date, today: date) -> tuple[StepResult, b
     return _cresult(
         day, "ok", None, "; ".join(snapshot.warnings) or None,
         http_status=fetched.status, rows_fetched=snapshot.futcom_count,
-        rows_new=report.inserted, rows_changed=report.revised,
+        rows_new=report.inserted, rows_changed=report.revised + report.filled,
         min_date=iso, max_date=iso, raw_file=raw_file,
     ), True
 

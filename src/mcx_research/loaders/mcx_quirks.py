@@ -19,6 +19,7 @@ Research tool for personal use, not investment advice.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterable, Mapping
 from datetime import date, datetime, timezone
@@ -102,7 +103,8 @@ def to_float(value: object) -> float | None:
             return None
     else:
         return None
-    return None if number != number else number  # NaN is blank
+    # NaN, inf and overflow ("1e999") are blank, never stored (02-REVIEW IN-05)
+    return number if math.isfinite(number) else None
 
 
 def to_int(value: object) -> int | None:

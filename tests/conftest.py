@@ -242,14 +242,42 @@ def _stat_triplet(path: Path):
     return (True, st.st_size, st.st_mtime_ns)
 
 
+_LIVE_UPDATE_LOG = _LIVE_LOGS_DIR / "update.log"
+
+
+def _scheduled_run_since(offset: int) -> bool:
+    """True when logs/update.log gained an ``update start ... started_by=scheduler`` line after
+    ``offset``. Only update.bat writes that file (stdout redirect), never a test process."""
+    try:
+        with open(_LIVE_UPDATE_LOG, "rb") as handle:
+            handle.seek(offset)
+            tail = handle.read()
+    except OSError:
+        return False
+    return b"update start" in tail and b"started_by=scheduler" in tail
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _live_db_untouched():
-    """Fail the run if the live database or its -wal file changed. Never opens them."""
+    """Fail the run if the live database or its -wal file changed. Never opens them.
+
+    A change made by the scheduled task during the session (it runs at 08:00, 14:00, 20:30 IST and
+    at log-on) is reported as a warning instead (02-REVIEW WR-08): it is not a test fault.
+    """
     wal = _LIVE_DB.with_name(_LIVE_DB.name + "-wal")
     before = (_stat_triplet(_LIVE_DB), _stat_triplet(wal))
+    log_offset = _stat_triplet(_LIVE_UPDATE_LOG)[1]
     yield
     after = (_stat_triplet(_LIVE_DB), _stat_triplet(wal))
-    if before != after:
+    if before != after and _scheduled_run_since(log_offset):
+        import warnings
+
+        warnings.warn(
+            "data/mcx_research.db changed during the test session, but logs/update.log shows a "
+            "scheduled update ran meanwhile; not treated as a test fault",
+            stacklevel=1,
+        )
+    elif before != after:
         pytest.fail(
             "data/mcx_research.db changed during the test session; a test reached "
             "the live database (or a scheduled update ran at the same time; "

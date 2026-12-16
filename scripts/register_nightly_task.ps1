@@ -24,6 +24,17 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+if ($Remove -and $DryRun) {
+    # -DryRun never changes anything, even together with -Remove (02-REVIEW IN-07)
+    $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($null -eq $existing) {
+        Write-Host "DRY RUN: no task named '$TaskName' is registered; -Remove would do nothing."
+    } else {
+        Write-Host "DRY RUN: -Remove would remove the task '$TaskName'. Nothing was changed."
+    }
+    exit 0
+}
+
 if ($Remove) {
     $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     if ($null -eq $existing) {
@@ -39,6 +50,12 @@ if ($Remove) {
 $root = Split-Path -Parent $PSScriptRoot
 $bat = Join-Path $root 'update.bat'
 if (-not (Test-Path -LiteralPath $bat)) { throw "update.bat not found at $bat" }
+if ($root.Contains('&')) {
+    # cmd.exe would split the command at '&' (02-REVIEW IN-07)
+    Write-Host "The project folder path contains '&', which the task command line cannot carry: $root"
+    Write-Host 'Move or rename the folder so its path has no ampersand, then run this again.'
+    exit 1
+}
 
 $user = "$env:USERDOMAIN\$env:USERNAME"
 
@@ -81,8 +98,15 @@ if ($DryRun) {
     exit 0
 }
 
-Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $triggers -Settings $settings `
-    -Principal $principal -Description $description -Force | Out-Null
+try {
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $triggers -Settings $settings `
+        -Principal $principal -Description $description -Force | Out-Null
+} catch {
+    Write-Host "Could not register the task: $($_.Exception.Message)"
+    Write-Host 'If it says "Access is denied", right-click register_task.bat and choose "Run as administrator".'
+    Write-Host 'The task itself still runs as you, without administrator rights.'
+    exit 1
+}
 
 Write-Host "Registered the task '$TaskName'."
 Get-ScheduledTask -TaskName $TaskName | Get-ScheduledTaskInfo | Format-List TaskName, LastRunTime, LastTaskResult, NextRunTime

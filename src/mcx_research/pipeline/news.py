@@ -63,7 +63,9 @@ def _window_days(params: dict) -> int | None:
 
 
 def _run_search(ctx: RunContext, item: WatchItem, query: str, result: StepResult) -> bool:
-    """Fill ``result`` for one search. Returns True when Google answered HTTP 429."""
+    """Fill ``result`` for one search. Returns True when Google refused (429 or 403): the guard
+    cooldown is started and no more searches are sent this run (02-REVIEW WR-07). A 5xx stays an
+    error for that one search, so one passing failure does not cost the other searches."""
     days = _window_days(item.params)
     if not query or days is None:
         result.status, result.reason = "error", "bad_search_params"
@@ -82,10 +84,11 @@ def _run_search(ctx: RunContext, item: WatchItem, query: str, result: StepResult
     )
     result.http_status = fetched.status
 
-    if fetched.status == 429:
-        guard.record_block("HTTP 429 from Google News")
-        result.status, result.reason = "blocked", "http_429"
-        result.message = "Google News returned HTTP 429; cooling down, no more searches this run"
+    status = fetched.status
+    if status in (403, 429):
+        guard.record_block(f"HTTP {status} from Google News")
+        result.status, result.reason = "blocked", f"http_{status}"
+        result.message = f"Google News returned HTTP {status}; cooling down, no more searches this run"
         return True
 
     failure = _fetch_failure(fetched)
@@ -130,18 +133,19 @@ def _run_search(ctx: RunContext, item: WatchItem, query: str, result: StepResult
 def run_news(ctx: RunContext) -> list[StepResult]:
     """Run every enabled Google News search; one StepResult per search, in watchlist order."""
     results: list[StepResult] = []
-    stopped_after_429 = False
+    stopped_after: str | None = None  # the reason Google refused earlier in this run
     for item in enabled_items(ctx.conn, "search", "google_news"):
         query = str(item.params.get("query") or "").strip()
         result = StepResult(source=SOURCE, status="ok", item_id=item.item_id, label=one_line(query, 200))
         started = time.monotonic()
-        if stopped_after_429:
-            result.status, result.reason = "blocked", "stopped_after_429"
-            result.message = "Google News answered HTTP 429 earlier in this run; not requested"
+        if stopped_after is not None:
+            code = stopped_after.removeprefix("http_")
+            result.status, result.reason = "blocked", f"stopped_after_{code}"
+            result.message = f"Google News answered HTTP {code} earlier in this run; not requested"
         else:
             try:
                 if _run_search(ctx, item, query, result):
-                    stopped_after_429 = True
+                    stopped_after = result.reason or "http_429"
             except GuardRefused as exc:
                 result.status, result.reason, result.message = "blocked", "guard_refused", one_line(exc)
             except Exception as exc:

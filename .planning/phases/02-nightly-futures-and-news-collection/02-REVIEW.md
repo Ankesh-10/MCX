@@ -149,11 +149,15 @@ def _watched_modules():
 **Issue:** `wait_for_network` succeeds only if a TCP connect to `news.google.com:443` works. If that one name does not resolve or is blocked (ISP/DNS hiccup, Google outage, a router filter), the run ends `failed / no_network` after 300 s and nothing else is attempted, although MCX, RBI, SEBI and PIB may be perfectly reachable. The page that is lost is the one that is only retrievable for about a day (catch-up covers 30 days, but only 4 per night and only after a new snapshot).
 **Fix:** Probe several independent hosts and succeed on the first that connects, e.g. `("news.google.com", 443)`, `("www.rbi.org.in", 443)`, `("1.1.1.1", 443)`. All are bare TCP connects, so MCX is still not contacted.
 
+**Status: FIXED (2026-12-16).** `default_network_probe` tries `NETWORK_PROBE_ADDRESSES` in order (news.google.com, www.rbi.org.in, www.sebi.gov.in; never MCX) and succeeds on the first connect. Tests: `test_probe_tries_the_next_host_when_one_fails`, `test_probe_is_false_only_when_every_host_fails`, `test_probe_hosts_never_include_mcx`.
+
 ### WR-04: A failing `log_fetch` aborts every remaining step (isolation hole)
 
 **File:** `src/mcx_research/pipeline/update.py:234-245,259-267`
 **Issue:** `record()` (which calls `log_fetch`) is not inside any `try`. If the DB is busy past the 5 s busy timeout or the disk is full while writing one result, the `OperationalError` escapes the `for name, step` loop, so the feeds and news steps never run, and the run row is closed as `failed` with no record of why. Step crashes are isolated; their logging is not.
 **Fix:** Wrap the body of `record()` (and the seed-failure `record`) in `try/except Exception: log.exception(...)` so a logging failure is logged to the file and the loop continues. Keep the in-memory `results` list authoritative for the run status.
+
+**Status: FIXED (2026-12-16).** `record()` catches a failing `log_fetch`, logs it with a traceback and carries on; the in-memory results still decide the run status. Test: `test_log_failure_does_not_stop_later_steps`.
 
 ### WR-05: `close_mcx_session()` closes mcx-data's process-wide singleton session
 
@@ -161,17 +165,23 @@ def _watched_modules():
 **Issue:** `mcxdata.session.get_session()` caches the session in a module global (`_SESSION`) and never rebuilds it. `RunContext.close_mcx_session()` closes that same object at the end of every run. In the CLI/Task Scheduler case (one process per run) that is harmless. Phase 4's in-app update button will call `run_update` repeatedly in one server process: the second run gets the already-closed session, every MCX request fails with a connection error, the guard records a 120 s soft block and nothing is stored, with no warm-up counted for that run. This is latent today but is certain to bite when the UI wires in.
 **Fix:** Do not close the singleton (`close_mcx_session` should just drop the reference), or build the session via `mcxdata.session._build_session()` so each run owns its session and its warm-up is counted by `mcx.acquire()` as designed.
 
+**Status: FIXED (2026-12-16).** `_default_mcx_session` calls `mcxdata.session.reset_session()` before and after `get_session()`, so every run builds and warms up its own session and no closed session stays cached in the process. Test: `test_each_run_gets_a_fresh_mcx_session`.
+
 ### WR-06: The catch-up only runs right after a new page snapshot, so most of the daily budget is never used and backlog drains 4 days per night
 
 **File:** `src/mcx_research/pipeline/bhavcopy.py:184-202,216-220`
 **Issue:** `run_bhavcopy` runs `run_catchup` only when the page step stored a NEW snapshot. The 14:00 / 20:30 / log-on runs skip with `snapshot_stored`, so a day normally spends 6 of the 12 allowed MCX requests, and a missed week is repaired at 4 days per night. If the new-snapshot run happens while MCX is blocked or the page step fails that day, no catch-up happens at all that day. With a 30-day window and 4 per night this still converges, but an outage of more than about 25 weekdays loses days to the window while budget sat unused.
 **Fix:** Run the catch-up whenever MCX is not stopped and candidates exist (it already has its own budget and `CATCHUP_RESERVE`), independent of the page result; keep the "never after a page failure" rule via `ctx.mcx_stopped`. At minimum, let the later daily runs continue the backlog.
 
+**Status: DEFERRED (2026-12-16): needs Ankesh's decision.** Running the catch-up on the later daily runs changes locked decision D-03 in 02-CONTEXT.md ("each night, after today's snapshot ... a few per night"). Proposal: when today's snapshot is already stored, let the 14:00/20:30/log-on runs continue the catch-up within the same budget and reserve (at most 4 per run, 12 per IST day).
+
 ### WR-07: Official-feed and Google 5xx/403 failures never start a cooldown
 
 **File:** `src/mcx_research/pipeline/feeds.py:301-324`, `src/mcx_research/pipeline/news.py:217-226`, `src/mcx_research/loaders/guards.py:255-257`
 **Issue:** Only `news.py` (HTTP 429) ever calls `record_block` for a non-MCX guard. The `rss` guard defines `block_cooldown_s=300` but nothing starts it: a 403/429/503 from RBI, SEBI or PIB is logged as an error and the next run (3 per day plus every logon) hits the same host again. Google News 5xx/403 is likewise not backed off. Not dangerous at this volume but it defeats the stated "lighter guards" and can get a home IP rate-limited.
 **Fix:** In `feeds._run_item`, on `fetched.status in (403, 429)` or any 5xx call `ctx.guards["rss"].record_block(f"HTTP {status}")` and mark the remaining feeds of that host `blocked/stopped_after_...`, as `news.py` does. Same for Google 403/5xx.
+
+**Status: FIXED (2026-12-16), narrowed.** A 403 or 429 from a feed host starts a persisted per-host cooldown (guard `rss:<host>`, 300 s), and that host's other feeds are not asked this run; other hosts go on. Google 403 now acts like 429 (cooldown, stop the remaining searches). 5xx stays an error for that one item, with no cooldown, because stopping a host's other feeds on one passing 5xx would break the UPD-03 isolation matrix. Tests: `test_feed_403_cools_down_its_host_only`, `test_feed_5xx_stays_a_single_error`, `test_google_403_stops_the_remaining_searches`.
 
 ### WR-08: Test reliability: tests lock in the flawed 404 behaviour, the live-DB session guard can fail spuriously, and the real HTTP session is never exercised
 
@@ -185,11 +195,15 @@ def _watched_modules():
 
 ## Info
 
+**Status: FIXED (2026-12-16), in part.** The 404 tests and the envelope tests changed with CR-01 and CR-02. `_live_db_untouched` now warns instead of failing when logs/update.log shows a `started_by=scheduler` run during the session. `test_curl_cffi_session_accepts_fetch_arguments` and `test_requests_session_accepts_fetch_arguments` bind the keyword arguments `fetch` passes against the real `Session.request` signatures, with no network. Not done: replacing the `test_no_live_db` regex scan; the runtime redirect in conftest and the live-DB session guard cover that gap.
+
 ### IN-01: `_failure` and `_past_fetch_failure` are near duplicates
 
 **File:** `src/mcx_research/pipeline/bhavcopy.py:157-181,399-436`
 **Issue:** The hard/soft/other mapping of a failed fetch is copied twice with small differences (the 404 special case in the second, which is CR-02). Duplicated mapping tables drift.
 **Fix:** One `_classify_failure(fetched) -> (status, reason, cooldown_s)` helper used by both.
+
+**Status: DEFERRED.** A refactor only; no behaviour change.
 
 ### IN-02: The "gaps older than 30 days" note is attached to the first result on every run
 
@@ -197,11 +211,15 @@ def _watched_modules():
 **Issue:** `_old_gap_days` is recomputed nightly and appended to the first catch-up row's message each time, so the same text is written to `fetch_log` every night forever.
 **Fix:** Only note it when the set of old gaps changed, or log it once at INFO.
 
+**Status: DEFERRED.** Cosmetic log repetition.
+
 ### IN-03: Stored feed text is unescaped after tags are stripped
 
 **File:** `src/mcx_research/loaders/rss_feeds.py:105-117`
 **Issue:** `html_to_text` strips tags and then runs `html.unescape`, so a summary containing `&lt;script&gt;` is stored as the literal text `<script>`. Harmless in the database; it becomes an XSS issue only if a future page renders summaries without escaping. Script/style element bodies are also kept as text.
 **Fix:** Note in the Phase 5/8 UI work that these fields are plain text and must be rendered escaped (React does this by default; do not use `dangerouslySetInnerHTML`). Optionally skip data inside `script`/`style`.
+
+**Status: DEFERRED to the UI phases.** Stored text is plain; render it escaped (React default, no `dangerouslySetInnerHTML`).
 
 ### IN-04: The watchlist schema is narrower than the "track anything" goal
 
@@ -209,11 +227,15 @@ def _watched_modules():
 **Issue:** `announcements.publisher` is `CHECK IN ('RBI','PIB','SEBI')` and `watchlist_items.kind` is `IN ('instrument','search','feed')`; adding another feed publisher later needs a table rebuild, which the add-only migration policy discourages. `_params_for` keeps only `symbol` for instruments, so a Phase 3 Yahoo entry with `ticker = "INR=X"` in the TOML would silently lose its `ticker`. Items are also defaulted to source `mcx` when none is given.
 **Fix:** Drop the publisher CHECK (validate in Python), and make `_params_for` copy all scalar keys of the entry except `enabled`/`source`.
 
+**Status: DEFERRED to Phase 3.** Schema and watchlist shape changes are an architecture choice for Phase 3 (Yahoo/FRED entries).
+
 ### IN-05: Numeric conversion silently blanks garbage and accepts `inf`
 
 **File:** `src/mcx_research/loaders/mcx_quirks.py:417-441`, `src/mcx_research/loaders/mcx_bhavcopy.py:130-158`
 **Issue:** `to_float("N/A")` is `None`, so a traded row with a corrupt `Close` stores NULL without any validation error, and `to_float("inf")`/`"1e999"` returns infinity, which would be stored in a REAL column. There is no sanity check (volume >= 0, close > 0 on traded rows) in `parse_page` or `parse_past_response`.
 **Fix:** Treat non-finite results as blank (`math.isfinite`), and warn (in `snapshot.warnings`) when a traded row has a NULL close or a negative value.
+
+**Status: FIXED in part (2026-12-16).** `to_float` blanks NaN, inf and overflow (`math.isfinite`). Not done: the traded-row sanity warning. Test: `test_to_float_blanks_non_finite`.
 
 ### IN-06: Saturday special sessions are never caught up
 
@@ -221,17 +243,23 @@ def _watched_modules():
 **Issue:** `expected_session` and `catchup_candidates` only consider Monday to Friday, so a Saturday MCX session (these happen) is stored only if the page shows it and is never back-filled.
 **Fix:** Acceptable for v1; record in the docs, or include Saturdays as low-priority candidates.
 
+**Status: DEFERRED.** Accepted for v1. Saturday sessions are stored only if the page shows them.
+
 ### IN-07: Task registration script edge cases
 
 **File:** `scripts/register_nightly_task.ps1:27-37,52-55,84-85`
 **Issue:** `-Remove` is handled before `-DryRun`, so `register_task.bat -Remove -DryRun` removes the task. `New-ScheduledTaskTrigger -AtLogOn -User` and `Register-ScheduledTask` can fail with "Access is denied" without elevation on some machines; `$ErrorActionPreference = 'Stop'` then ends with a raw PowerShell error. The command line breaks if the project path contains `&`.
 **Fix:** Check `-DryRun` first; wrap the register call in `try/catch` with a plain-language message; document that a path with `&` is unsupported.
 
+**Status: FIXED (2026-12-16).** `-Remove -DryRun` changes nothing. A failed registration prints a plain message and the "Run as administrator" hint. A project path containing `&` is refused with an explanation. Test: `test_register_script_dry_run_wins_over_remove_and_explains_failures`. Both dry-run forms were run on this PC, and both left the task unregistered.
+
 ### IN-08: Small accuracy issues in logging and records
 
 **File:** `src/mcx_research/pipeline/runlog.py:108-110`, `src/mcx_research/pipeline/update.py:238-245`, `src/mcx_research/pipeline/rawstore.py:193`
 **Issue:** `LOG_FORMAT` timestamps are the PC's local time ("the PC runs in IST" is an assumption; the start/end lines are explicit IST, the rest are not). `rows_changed` records only `revised` and drops `filled`. The ledger's `raw_sha256` is the hash of the gzip output, which depends on the zlib build, not the page content, so it cannot be compared with the Phase 1 raw hashes.
 **Fix:** Use an IST formatter (`logging.Formatter.converter`) or label the zone; log `revised + filled`; hash the uncompressed bytes (or store both).
+
+**Status: FIXED in part (2026-12-16).** `rows_changed` now counts revised + filled. Deferred: an IST log formatter and hashing the uncompressed raw bytes (that would change the meaning of stored hashes).
 
 ---
 
