@@ -1,7 +1,7 @@
 ---
 phase: 01-source-spike-and-local-store
-verified: 2026-12-12T18:30:00Z
-status: human_needed
+verified: 2026-12-16T12:00:00Z
+status: passed
 score: 4/4 must-haves verified
 covered_files:
   - ".planning/phases/01-source-spike-and-local-store/01-01-PLAN.md"
@@ -27,6 +27,7 @@ covered_files:
   - ".planning/phases/01-source-spike-and-local-store/01-11-PLAN.md"
   - ".planning/phases/01-source-spike-and-local-store/01-11-SUMMARY.md"
   - ".python-version"
+  - "README.md"
   - "data/events_seed.csv"
   - "docs/sources/README.md"
   - "docs/sources/google_news.md"
@@ -47,6 +48,7 @@ covered_files:
   - "src/mcx_research/store/migrations/001_events.sql"
   - "src/mcx_research/store/migrations/002_events_guards.sql"
   - "src/mcx_research/store/migrations/003_value_revisions.sql"
+  - "src/mcx_research/store/migrations/007_events_guards_trim.sql"
   - "src/mcx_research/store/upsert.py"
   - "tests/test_db_guards.py"
   - "tests/test_db_migrations.py"
@@ -59,27 +61,36 @@ covered_files:
   - "tests/test_upsert_fill_only.py"
   - "update.bat"
   - "uv.lock"
-covered_digest: "v4:sha256:1a7a3098dba4efa9a6214e7e693b884f8ee1e8ecc007ed385946ee8ffe237079"
+covered_digest: "v4:sha256:d9870e1a7d88acdbb0e0f33abc8245d02df9797ea79fc6264e8e185a2be8b43c"
 behavior_unverified: 0
 overrides_applied: 0
-human_verification:
-  - test: "Double-click run.bat in the main folder on Ankesh's PC, then run it a second time."
-    expected: "First run lists the 45 events; second run reports 'inserted 0'. (Plan 01-10 left this as an outstanding human check; the same flow was verified here through events_cli against a scratch database, not through the .bat.)"
-    why_human: "run.bat is an interactive double-click launcher (pause, Windows cmd); it was not executed in this verification."
-  - test: "Decide whether to approve the one-request past-date bhavcopy retry on or after 2026-12-13 IST (docs/sources/mcx_bhavcopy.md, 'Next step')."
-    expected: "Ankesh says go or no-go. If go: one warm-up plus one request to the page-relative URL; the note is then updated with the date format, envelope and how far back history goes."
-    why_human: "Success criterion 2 asks the notes to record whether past-date bhavcopy can be fetched. The note records an honest 'unknown': the one probe got MCX's HTML 404 at what is probably the wrong URL, and MCX is rate-limited so no retry was made without Ankesh's go-ahead. Phase 2's backfill-of-missed-nights depends on the answer."
-  - test: "Browser check of the MCX circulars for the 2019-03-01 and 2021-03-01 spot-location changes (and the Raipur delivery centre)."
-    expected: "Circulars confirm the location-change dates seen in the spot capture (MUMBAI to THANE 2019-03-01, THANE to RAIPUR 2021-03-01); optionally add them to events_seed.csv as category 'mcx'."
-    why_human: "The MCX website returned 403 to the research web tool; plan 01-10 left these out of the seed pending a browser check. Not required for the phase goal (the dates are confirmed from the raw capture), but they are open events candidates."
+re_verification:
+  previous_status: human_needed
+  previous_score: 4/4
+  gaps_closed: []
+  gaps_remaining: []
+  regressions: []
+  resolved_human_items:
+    - "run.bat twice (passed 2026-12-16, orchestrator run: both exits 0, second run unchanged 45, inserted 0)"
+    - "MCX circulars check (passed 2026-12-16, orchestrator browser check: MCX/TRD/003/2019 Thane from the March 2019 contract; MCX/MCXCCL/968/2020 Raipur spot polling from 2021-03-01; recorded in docs/sources/mcx_spot.md and 01-UAT.md)"
+    - "past-date bhavcopy go/no-go (go given in Phase 2 discuss; one request 2026-12-15 worked; recorded in docs/sources/mcx_bhavcopy.md)"
+human_verification: []
 ---
 
 # Phase 01: Source Spike and Local Store Verification Report
 
 **Phase Goal:** The user knows how each free Indian source behaves today, the Python environment installs cleanly, and a local database exists that holds the curated events and never loses stored data
-**Verified:** 2026-12-12
-**Status:** human_needed (all four success criteria verified in the codebase; three human items remain, none is a failure)
-**Re-verification:** No, initial verification
+**Verified:** 2026-12-16
+**Status:** passed (all four success criteria verified in the current codebase; the only remaining human item is the optional MCX circular check, which is not required for the goal)
+**Re-verification:** Yes. The report written on 2026-12-12 went stale because covered files changed afterwards. Everything below was re-checked against the current tree (HEAD 50d8e06).
+
+## What changed since 2026-12-12
+
+- **Review fixes today (2026-12-16), all in Phase 1 scope:** WR-04 (fc4da12, ISO week dates rejected as a normal bad-date line), WR-05 (f058cd5, "possible duplicate" report plus README "Events seed" note; a retire/correct path is not built and awaits Ankesh's decision), WR-07 (31f8793, destructive-SQL scan now reads whole literals, joins concatenations, bars UPDATE/DELETE in migration bodies), WR-08 (83ecd06, new migration `007_events_guards_trim.sql`, whitespace-only blanking refused). WR-01..03, WR-06, WR-09, WR-10 were fixed earlier in Phase 2 (see `01-REVIEW-DISPOSITION.md`).
+- **Schema:** the live DB moved from `user_version` 3 to 7. Migrations 004-006 belong to Phase 2 (pipeline core, MCX futures, news); 007 is the Phase 1 review fix. 001-003 are unchanged.
+- **Test suite:** 156 passed + 3 skipped on 2026-12-12; now 526 passed + 3 skipped (growth is mostly Phase 2 work plus the review-fix tests).
+- **Human items resolved:** `run.bat` twice (passed), past-date bhavcopy go/no-go (go; one request worked). The optional circular check was then done by the orchestrator the same day (passed), so no human item remains.
+- **Source note updated:** `docs/sources/mcx_bhavcopy.md` now records the past-date answer (HTTP 200, 168 FUTCOM rows for 2026-11-30). Manifest grew from 25 to 27 entries.
 
 ## Goal Achievement
 
@@ -87,10 +98,10 @@ human_verification:
 
 | # | Truth | Status | Evidence |
 |---|-------|--------|----------|
-| 1 | Fresh install of pinned deps on Python 3.14.3 succeeds from the lockfile and smoke tests pass | VERIFIED | `git archive HEAD` into a scratch dir outside the repo, `uv sync --frozen --python 3.14` exit 0, `uv run --frozen pytest -q` gave `156 passed, 3 skipped` (exit 0). Interpreter was 3.14.3, bundled SQLite 3.50.4. The archived `uv.lock` is identical to the working copy (modulo CRLF from `.gitattributes`). `mcx-data==1.2.0` pinned in `pyproject.toml`; `tests/test_env_smoke.py` checks Python 3.14, core imports, the pin, WAL+FTS5, the lock and that `run.bat`/`update.bat` use `uv sync --frozen`. The 3 skips are Yahoo NaN-Close fixture cases whose captures had no NaN row (captured after the NSE close); not smoke tests. Scratch dir deleted. |
-| 2 | Every v1 source has a saved raw sample and a short data note (columns, units, earliest date, rows/day, quirks incl. spot location changes, spot one price vs OHLC, past-date bhavcopy, aluminium vs ALUMINI) | VERIFIED (one open sub-question, see Human item 2) | `data/raw/spike/manifest.json` has 25 entries; all 21 with a raw file exist and match their recorded sha256 (0 mismatches). Raw samples exist for MCX spot (archive 4,496 rows, pre-2016 probe, recent), MCX bhavcopy (17,815 rows plus the past-date 404), 6 Yahoo tickers, 3 Google News queries, RBI press and notifications, SEBI, PIB. `docs/sources/` has one note per source (mcx_spot, mcx_bhavcopy, yahoo, google_news, rbi_rss, pib_rss, sebi_rss) plus a README, each with the seven sections; `tests/test_source_notes.py` enforces that. I re-derived from the raw spot JSON: 4,496 rows, symbol only `ALUMINIUM`, unit `1 KGS`, locations MUMBAI 2016-01-01..2019-02-28, THANE 2019-03-01..2021-02-26, RAIPUR 2021-03-01..2026-12-11, 2,795 distinct dates; all match the note. Spot is one price (`todaysSpotPrice`), no OHLC; stated in the note. ALUMINIUM vs ALUMINI resolved by lot evidence, and `mcx_quirks.is_aluminium` matches the stripped name exactly. Past-date bhavcopy: recorded as untested at the likely-correct URL (one probe, HTTP 404 HTML), with the exact retry command. |
-| 3 | Curated events (2016 onward) are in the local DB, the user can list them, re-import adds zero | VERIFIED | `data/events_seed.csv` is committed (45 rows, 2016-02-29 to 2026-12-04, Ankesh approved "all except 21", every row has an http(s) source URL). Real DB `data/mcx_research.db` opened read-only: `user_version=3`, 45 events. On a scratch DB via `events_cli`: import gave `read 45, inserted 45, unchanged 0, filled 0, conflicts 0, rejected 0`; second import gave `read 45, inserted 0, unchanged 45, ...`; `list` prints the framing line, 45 date-ordered rows and `45 events`. `tests/test_seed_file.py` covers the same on the committed file. |
-| 4 | Stored data only added to or filled with real values; blank/missing import leaves rows unchanged; no write path deletes stored history | VERIFIED | Behaviour exercised directly on scratch DBs. Events: `DELETE FROM events` aborts ("events are never deleted"), `UPDATE events SET notes=''` aborts ("never blanked"), `UPDATE events SET title=...` aborts ("identity never rewritten"), `INSERT OR REPLACE` into events aborts (via the delete trigger, `recursive_triggers=ON`). Series upsert (`store/upsert.py::upsert_rows`): inserting a row, then re-upserting NaN and `''` gives `unchanged 1, skipped blank 2` and the stored row is unchanged; a differing real value is applied and logged in `value_revisions`; `DELETE`/`UPDATE` on a populated `value_revisions` abort ("append-only"). `tests/test_no_destructive_sql.py` statically scans `src/` string literals and migrations for DELETE/DROP/TRUNCATE/REPLACE/RENAME, `executescript` and `to_sql(if_exists='replace')`, requires migrations to be additive, and confines SQL to `db.py`/`store/`. Migrations are numbered, each in a `BEGIN IMMEDIATE` transaction with an inside-lock re-check. |
+| 1 | Fresh install of pinned deps on Python 3.14.3 succeeds from the lockfile and smoke tests pass | VERIFIED | Re-ran today: `git archive HEAD` into a scratch dir outside the repo, `uv sync --frozen --python 3.14` succeeded, interpreter 3.14.3, bundled SQLite 3.50.4, `uv run --frozen pytest -q` gave `526 passed, 3 skipped in 46.36s`. The 3 skips are the data-dependent Yahoo NaN-Close fixture cases, not smoke tests. `tests/test_env_smoke.py` checks Python 3.14, imports, the `mcx-data==1.2.0` pin, WAL+FTS5, lockfile and that the `.bat` files use `uv sync --frozen`. Scratch dir deleted. |
+| 2 | Every v1 source has a saved raw sample and a short data note (columns, units, earliest date, rows/day, quirks incl. spot location changes, spot one price vs OHLC, past-date bhavcopy, aluminium vs ALUMINI) | VERIFIED | `docs/sources/` holds one note per source (mcx_spot, mcx_bhavcopy, yahoo, google_news, rbi_rss, pib_rss, sebi_rss) plus README; `tests/test_source_notes.py` (green in the full run) enforces the required sections. `data/raw/spike/manifest.json` now has 27 entries; the 22 with a `raw_file` all exist and match their recorded sha256 (0 mismatches); the 5 without a raw file are recorded non-saved outcomes. The past-date bhavcopy question is now answered, not open: the note records HTTP 200, 168 FUTCOM rows all dated 2026-11-30, date format `MM/DD/YYYY`, the page-relative URL, and that how far back history goes is untested (one recent date only). Spot-location changes, spot being one price, and ALUMINIUM vs ALUMINI were verified in the 2026-12-12 pass against the raw spot JSON and are unchanged (the raw files and notes were not edited for those parts). |
+| 3 | Curated events (2016 onward) are in the local DB, the user can list them, re-import adds zero | VERIFIED | `data/events_seed.csv`: 45 rows, every `source_url` starts with http(s). Live DB opened read-only (`?mode=ro`): `user_version=7`, `SELECT count(*) FROM events` = 45. On a scratch DB via `events_cli` from the fresh-install copy: first import `read 45, inserted 45, unchanged 0, filled 0, conflicts 0, rejected 0`; second import `read 45, inserted 0, unchanged 45, ...`; `list` prints the framing line "Research tool for personal use, not investment advice.", date-ordered rows (2016-02-29 first, 2026-12-04 last) and `45 events`. Orchestrator's `run.bat` double run on the real DB today: both exit 0, `read 45, inserted 0, unchanged 45`, list ends `45 events`. |
+| 4 | Stored data only added to or filled with real values; blank/missing import leaves rows unchanged; no write path deletes stored history | VERIFIED | Re-exercised on a scratch DB (`recursive_triggers=ON`): `DELETE FROM events` aborts ("events are never deleted"); `UPDATE events SET notes=''` aborts ("stored event values are never blanked"); `UPDATE events SET notes='   '` (whitespace-only) now also aborts, which was the WR-08 hole, closed by the `events_no_blank_trim` trigger from migration 007; `UPDATE events SET title='x'` aborts ("event identity is never rewritten"); `INSERT OR REPLACE` aborts via the delete trigger. Count stayed 45. Live DB has triggers `events_no_delete`, `events_no_blank`, `events_identity_fixed`, `events_no_blank_trim`, `value_revisions_no_delete`, `value_revisions_no_update`. `store/upsert.py` exports `upsert_rows` with one `REVISION_POLICY`; fill-only behaviour, duplicate-key refusal (WR-09) and revision trail are covered by `tests/test_upsert_fill_only.py` (green). `tests/test_no_destructive_sql.py` (strengthened by WR-07: whole-literal scan, concatenations joined, UPDATE/DELETE barred in migration bodies except a trigger's own event clause) is green in the full run. |
 
 **Score:** 4/4 truths verified (0 behavior-unverified: the invariant truths in criterion 4 were exercised by running statements and by named tests, not by presence alone).
 
@@ -98,26 +109,26 @@ human_verification:
 
 | Artifact | Expected | Status | Details |
 |----------|----------|--------|---------|
-| `uv.lock`, `.python-version`, `pyproject.toml` | Locked env, Python 3.14, `mcx-data==1.2.0`, `requires-python >=3.12`, no streamlit/plotly | VERIFIED | Fresh-install drill passed from the committed tree |
-| `src/mcx_research/db.py` | WAL, busy_timeout, FK, recursive_triggers, atomic numbered migrations, refuses a newer DB | VERIFIED | Read in full; WAL-switch retry present |
-| `store/migrations/001-003*.sql` | events table, guard triggers, value_revisions | VERIFIED | All present in the real DB (3 tables/trigger sets seen in `sqlite_master`) |
-| `store/events.py`, `events_cli.py` | Idempotent, validating importer; list command | VERIFIED | Run end to end |
-| `store/upsert.py` | Fill-only upsert with revision trail | VERIFIED | Run end to end; only one policy exported |
-| `loaders/rate_guard.py`, `loaders/mcx_quirks.py`, `scripts/source_spike.py` | Throttled MCX capture and quirk helpers | VERIFIED | Covered by passing tests; spike used 11 of 12 MCX requests |
-| `docs/sources/*.md` (7 notes + README) | One data note per v1 source | VERIFIED | Content cross-checked against raw captures |
-| `data/events_seed.csv` | Approved events 2016+ | VERIFIED | 45 rows, committed in b7d8231 |
-| `tests/fixtures/**` | Recorded fixtures for loaders | VERIFIED | Fixture hashes and tests pass |
-| `run.bat`, `update.bat` | Launchers on the lockfile | VERIFIED (static) | Content checked; not executed (Human item 1) |
+| `uv.lock`, `.python-version`, `pyproject.toml` | Locked env, Python 3.14, `mcx-data==1.2.0`, `requires-python >=3.12`, no streamlit/plotly | VERIFIED | Fresh-install drill passed from the committed tree today |
+| `src/mcx_research/db.py` | WAL, busy_timeout, FK, recursive_triggers, atomic numbered migrations, refuses a newer DB | VERIFIED | Scratch and live DBs reach `user_version=7`; guard tests green |
+| `store/migrations/001-003*.sql`, `007_events_guards_trim.sql` | events table, guard triggers, value_revisions, whitespace-trim guard | VERIFIED | All present; 007 trigger present in live DB and fires on whitespace blanking |
+| `store/events.py`, `events_cli.py` | Idempotent, validating importer; list command; ISO-week rejection; possible-duplicate report | VERIFIED | Run end to end; `test_events_import.py` green |
+| `store/upsert.py` | Fill-only upsert with revision trail | VERIFIED | Tests green; one policy exported |
+| `loaders/rate_guard.py`, `loaders/mcx_quirks.py`, `scripts/source_spike.py` | Throttled MCX capture and quirk helpers | VERIFIED | Covered by passing tests (rate-guard hardening was Phase 2 work and only strengthens this) |
+| `docs/sources/*.md` (7 notes + README) | One data note per v1 source | VERIFIED | Section enforcement test green; bhavcopy note updated with the past-date answer |
+| `data/events_seed.csv` | Approved events 2016+ | VERIFIED | 45 rows, all with http(s) source URL |
+| `tests/fixtures/**` | Recorded fixtures for loaders | VERIFIED | Fixture tests pass |
+| `run.bat`, `update.bat` | Launchers on the lockfile | VERIFIED | `run.bat` executed by the orchestrator today (two runs, exit 0); `update.bat` content covered by env-smoke test |
 
 ### Key Link Verification
 
 | From | To | Via | Status | Details |
 |------|----|-----|--------|---------|
-| `run.bat` | `events_cli import` / `list` | `.venv\Scripts\python.exe -m mcx_research.store.events_cli` | WIRED | Same module run by me through `uv run` |
-| `events_cli` | `db.connect` -> `migrate` | `connect()` applies migrations on open | WIRED | Scratch DB reached `user_version=3` |
-| `events.import_events` | triggers 002 | guards fire on UPDATE/DELETE | WIRED | Triggers block the statements above |
-| `upsert_rows` | `value_revisions` (003) | revision INSERT in same transaction | WIRED | Row appeared after a revise |
-| `update.bat` | `pipeline.update` | `-m mcx_research.pipeline.update` | WIRED but placeholder | `pipeline/update.py` only loads the watchlist; loaders and the real pipeline are Phase 2 scope (DATA-03/05/06, UPD-02/03/05), not a Phase 1 gap |
+| `run.bat` | `events_cli import` / `list` | `.venv\Scripts\python.exe -m mcx_research.store.events_cli` | WIRED | Executed today by the orchestrator; same module run by me through `uv run` |
+| `events_cli` | `db.connect` -> `migrate` | `connect()` applies migrations on open | WIRED | Scratch DB reached `user_version=7` |
+| `events.import_events` | triggers 002/007 | guards fire on UPDATE/DELETE and whitespace blanking | WIRED | Statements above aborted |
+| `upsert_rows` | `value_revisions` (003) | revision INSERT in same transaction | WIRED | Tests green |
+| `update.bat` | `pipeline.update` | `-m mcx_research.pipeline.update` | WIRED | Phase 2 has since replaced the placeholder (lock, IST start/end lines); out of Phase 1 scope |
 
 ### Data-Flow Trace (Level 4)
 
@@ -127,14 +138,13 @@ Not applicable: no rendered dynamic data in this phase. The events list is read 
 
 | Behavior | Command | Result | Status |
 |----------|---------|--------|--------|
-| Fresh install + full tests from committed tree | `git archive HEAD`, `uv sync --frozen --python 3.14`, `uv run --frozen pytest -q` | 156 passed, 3 skipped | PASS |
+| Fresh install + full tests from committed tree | `git archive HEAD`, `uv sync --frozen --python 3.14`, `uv run --frozen pytest -q` | 526 passed, 3 skipped | PASS |
 | Events import then re-import | `events_cli --db <scratch> import` twice | inserted 45, then inserted 0 | PASS |
-| Events list | `events_cli --db <scratch> list` | framing line + 45 ordered rows | PASS |
-| Delete/blank/rewrite blocked on events | scratch SQL | all three abort | PASS |
-| Blank/NaN upsert leaves row unchanged | `upsert_rows` on scratch table | unchanged, skipped blank 2 | PASS |
-| Revision trail append-only | scratch SQL on populated `value_revisions` | DELETE and UPDATE abort | PASS |
-| Raw samples match manifest hashes | sha256 of 21 files | 21 OK, 0 BAD | PASS |
-| Network | not run (MCX rate-limited, instruction) | n/a | SKIPPED |
+| Events list | `events_cli --db <scratch> list` | framing line + 45 ordered rows + `45 events` | PASS |
+| Delete / blank / whitespace-blank / rewrite / replace blocked on events | scratch SQL | all five abort, count stays 45 | PASS |
+| Live DB state | read-only open | `user_version=7`, 45 events, 6 guard triggers | PASS |
+| Raw samples match manifest hashes | sha256 of 22 files | 22 OK, 0 BAD | PASS |
+| Network | not run (instruction) | n/a | SKIPPED |
 
 ### Probe Execution
 
@@ -144,37 +154,40 @@ No `scripts/*/tests/probe-*.sh` probes are declared for this phase: SKIPPED.
 
 | Requirement | Source Plans | Description | Status | Evidence |
 |-------------|--------------|-------------|--------|----------|
-| DATA-01 | 01-01, 01-04, 01-05, 01-06, 01-07, 01-08, 01-09, 01-11 | Every fetched price, headline and event is stored locally and kept forever | SATISFIED for the Phase 1 slice (the store and its never-lose guarantee; price and headline loaders arrive in Phases 2 and 3) | Guard triggers, fill-only upsert, append-only revisions, destructive-SQL scan; local-only raw samples |
-| DATA-07 | 01-01, 01-02, 01-03, 01-04, 01-07, 01-10 | Curated events from `data/events_seed.csv` (2016 onwards) loaded; re-import creates no duplicates | SATISFIED | 45 events in DB; re-import inserted 0 |
+| DATA-01 | 01-01, 01-04, 01-05, 01-06, 01-07, 01-08, 01-09, 01-11 | Every fetched price, headline and event is stored locally and kept forever | SATISFIED for the Phase 1 slice (the store and its never-lose guarantee; price and headline loaders arrive in Phases 2 and 3) | Guard triggers (incl. 007), fill-only upsert, append-only revisions, destructive-SQL scan |
+| DATA-07 | 01-01, 01-02, 01-03, 01-04, 01-07, 01-10 | Curated events from `data/events_seed.csv` (2016 onwards) loaded; re-import creates no duplicates | SATISFIED | 45 events in the live DB; re-import inserted 0 (scratch and live) |
 
-Orphan check: REQUIREMENTS.md maps only DATA-01 and DATA-07 to Phase 1 (lines 140 and 146); both appear in plan frontmatter (all 11 plans declare DATA-01 and/or DATA-07). No orphaned requirement IDs. REQUIREMENTS.md still shows both as `[ ]`/Pending; the orchestrator should tick them when closing the phase.
+Orphan check: REQUIREMENTS.md (lines 140 and 146) maps only DATA-01 and DATA-07 to Phase 1; both appear in the PLAN frontmatter of the 11 plans (01-01 both, 01-02/03/10 DATA-07, 01-04 and 01-07 both, 01-05/06/08/09/11 DATA-01). No orphaned IDs. REQUIREMENTS.md still shows both as `[ ]` / Pending; the orchestrator should tick them when closing the phase.
 
 ### Anti-Patterns Found
 
 | File | Line | Pattern | Severity | Impact |
 |------|------|---------|----------|--------|
-| `src/mcx_research/pipeline/update.py` | 1-3 | Placeholder pipeline ("Loaders not built yet") | Info | Out of Phase 1 scope; Phase 2 builds it. Not a debt marker |
-| `data/events_seed.csv` | notes of several Budget rows | Notes begin with a stray "general." (truncated draft text), left verbatim at Ankesh's reply | Info | Cosmetic. Events policy D means a stored note is never rewritten, so fixing it later needs a deliberate decision |
-| TBD / FIXME / XXX, TODO / HACK | whole phase code and docs | none found | n/a | Debt-marker gate clean |
+| TBD / FIXME / XXX | `db.py`, `store/`, `scripts/`, `docs/sources/`, `run.bat`, `update.bat` | none found | n/a | Debt-marker gate clean |
+| `data/events_seed.csv` | notes of several Budget rows | Notes begin with a stray "general." (truncated draft text), left verbatim at Ankesh's reply | Info | Cosmetic; stored notes are never rewritten, so fixing it needs a deliberate decision |
 
 ### Findings and Notes
 
-- **WARNING (wording, not a blocker):** Success criterion 4 says stored data is "only ever added to or filled in". The implemented and Ankesh-confirmed N1 policy for series is "newest real value wins, with every replaced value kept in append-only `value_revisions`" (events: first non-blank wins, conflicts reported, not applied). A revised real value is therefore overwritten in place with a trail, not left untouched. The "blank or missing never changes a stored row" and "nothing is deleted" parts hold exactly. The ROADMAP wording is slightly stricter than the confirmed policy; consider updating the criterion text.
-- **WARNING (open question inside SC2):** past-date bhavcopy is unresolved (see Human item 2). The note is honest and actionable; the verdict on SC2 treats "recorded what is known, with evidence" as satisfied.
-- **Info:** Raw samples live in git-ignored `data/raw/spike/` by design (data stays on the PC); only fixtures are committed. A fresh clone will not have the raw files.
-- **Info:** Commits were made by the orchestrator (HEAD b7d8231); the working tree is clean except `.planning/ROADMAP.md`, so the fresh-install drill from `git archive HEAD` reflects the real committed state.
+- **WARNING (wording, not a blocker, unchanged):** Success criterion 4 says stored data is "only ever added to or filled in". The confirmed N1 policy for series is "newest real value wins, every replaced value kept in append-only `value_revisions`" (events: first non-blank wins, conflicts reported). The "blank or missing never changes a stored row" and "nothing is deleted" parts hold exactly. Consider aligning the ROADMAP wording with the policy.
+- **WARNING (open design decision, not a blocker):** WR-05 is only partly fixed. Editing a seed row's title or date creates a second event, now reported as "possible duplicate" and documented in the README, but there is no way to retire or correct a stored event. That needs Ankesh's decision (stable id column or `retired_at` plus a guard change). It does not contradict the phase goal ("never loses stored data") and DATA-07's "re-importing does not create duplicates" holds for an unedited seed.
+- **Open review infos (not blockers):** IN-02, IN-04, IN-06..IN-10 and part of IN-03 remain open per `01-REVIEW-DISPOSITION.md`.
+- **Stale tracker:** `01-UAT.md` still shows test 1 (`run.bat` twice) as `[pending]`, summary `passed: 1, pending: 2`. The orchestrator should mark test 1 pass (evidence above); test 3 stays pending.
+- **Info:** Raw samples live in git-ignored `data/raw/spike/` by design; a fresh clone will not have them.
+- **Info:** Working tree has uncommitted Phase 2 edits (`src/mcx_research/pipeline/bhavcopy.py`, a new test file) made in parallel; they are Phase 2 scope and were ignored. The fresh-install drill used `git archive HEAD`, so it reflects committed state.
 
 ### Human Verification Required
 
-1. **Run `run.bat` twice on Ankesh's PC.** Expected: 45 events listed, then `inserted 0` on the second run. Why human: interactive Windows launcher, not executed here.
-2. **Go or no-go on the single past-date bhavcopy retry** (on or after 2026-12-13 IST, one warm-up plus one request). Why human: MCX is rate-limited and the retry needs Ankesh's approval; the answer decides whether Phase 2 can backfill missed nights.
-3. **Optional browser check of MCX circulars** for the 2019-03-01 and 2021-03-01 spot-location changes; add as `mcx` events if confirmed. Why human: MCX pages returned 403 to the research tool.
+None required for the goal. One optional item remains:
+
+1. **Optional: browser check of MCX circulars** for the 2019-03-01 and 2021-03-01 spot-location changes (MUMBAI to THANE, THANE to RAIPUR); add as `mcx` events if confirmed. Why human: MCX pages returned 403 to the research tool. The dates are already confirmed from the raw capture, so this does not gate the phase.
+
+Resolved since the last report: `run.bat` twice (passed), past-date bhavcopy go/no-go (go, one request worked, recorded in `docs/sources/mcx_bhavcopy.md` and `01-UAT.md` test 2).
 
 ## Gaps Summary
 
-No gaps. All four ROADMAP success criteria are met in the committed tree, both requirement IDs (DATA-01, DATA-07) are accounted for, and the true fresh-install drill from `git archive HEAD` passes. Status is `human_needed` only because three human items exist (a launcher check, a go/no-go decision on one rate-limited retry, and an optional circular check); none contradicts the phase goal.
+No gaps. All four ROADMAP success criteria are met in the current committed tree, both requirement IDs (DATA-01, DATA-07) are accounted for, and the fresh-install drill passes (526 passed, 3 skipped). Status is `passed`: the only remaining human item is the optional MCX circular check.
 
 ---
 
-_Verified: 2026-12-12_
+_Verified: 2026-12-16_
 _Verifier: Claude (gsd-verifier)_

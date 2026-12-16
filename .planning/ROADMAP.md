@@ -14,7 +14,7 @@ v1 is India-only: no COMEX, foreign stocks, Shanghai, USD/CNY, DXY, crude, natur
 
 Decimal phases appear between their surrounding integers in numeric order.
 
-- [ ] **Phase 1: Source Spike and Local Store** - Check every free Indian source live, install cleanly, and set up the local store with the curated events
+- [x] **Phase 1: Source Spike and Local Store** - Check every free Indian source live, install cleanly, and set up the local store with the curated events (completed 2026-12-16)
 - [ ] **Phase 2: Nightly Futures and News Collection** - The single update pipeline collects the bhavcopy, Google News and RBI/PIB/SEBI every night, unattended
 - [ ] **Phase 3: Ten-Year History on One Calendar** - Backfill MCX aluminium spot and the Indian market series, lined up on the MCX trading-day calendar
 - [ ] **Phase 4: App Shell and Overview** - Choose the frontend; deliver the Overview page and one-click "Update all data"
@@ -39,7 +39,7 @@ Decimal phases appear between their surrounding integers in numeric order.
   2. Every v1 source (MCX spot via mcx-data, MCX bhavcopy, the Yahoo tickers for USD/INR, Hindalco, NALCO, Vedanta, Nifty Metal and Nifty 50, Google News RSS, and the RBI, PIB and SEBI RSS feeds) has a saved raw sample and a short data note. Each note records columns, units, earliest date, rows per day and quirks, including the spot location changes, whether spot has one price or OHLC, whether past-date bhavcopy can be fetched, and which MCX name is aluminium (not ALUMINI)
   3. The curated events from `data/events_seed.csv` (2016 onwards) are in the local database and the user can list them; importing the file again adds zero rows
   4. Stored data is only ever added to or filled in with real values: importing a file with blank or missing values leaves existing rows unchanged, and no write path deletes stored history
-**Plans**: 11/11 plans executed
+**Plans**: 11/11 plans complete
 **Wave 1**
 - [x] 01-01: Walking skeleton: locked uv environment, SQLite connect + migration 001, events import/list CLI
 - [x] 01-02: Draft sourced events: budget, duty, trade remedy, quality orders (for Ankesh's review)
@@ -263,7 +263,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 →
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 1. Source Spike and Local Store | 11/11 | In Progress | - |
+| 1. Source Spike and Local Store | 11/11 | Complete    | 2026-12-16 |
 | 2. Nightly Futures and News Collection | 14/14 | In Progress | - |
 | 3. Ten-Year History on One Calendar | 0/TBD | Not started | - |
 | 4. App Shell and Overview | 0/TBD | Not started | - |

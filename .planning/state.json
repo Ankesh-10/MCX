@@ -6,7 +6,7 @@
     {
       "number": "1",
       "name": "Source Spike and Local Store",
-      "status": "in_progress"
+      "status": "complete"
     },
     {
       "number": "2",
@@ -61,8 +61,8 @@
   ],
   "next": {
     "command": "/gsd-progress --next",
-    "label": "Advance to the next step",
-    "reason": "Phase 2 of 11 · 0% · executing"
+    "label": "Advance to the next step (verify)",
+    "reason": "Phase 2 of 11 · 9% · ready to verify"
   },
-  "updated_at": "2026-12-15T06:15:15.943Z"
+  "updated_at": "2026-12-16T05:28:45.763Z"
 }
