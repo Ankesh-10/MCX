@@ -90,7 +90,7 @@ The 17 raw columns as captured, with the Python type of the value:
 uv run python -X utf8 scripts/source_spike.py mcx-bhavcopy
 ```
 
-One warm-up GET plus one page request, 2 MCX requests. Guard limits, enforced by `RateGuard` and shared across runs: 10 seconds between MCX requests, at most 12 MCX requests per IST day, stop on a 403 or 404, then a 600 second cooldown. Never loop retries against MCX. The page returns today's snapshot only, so a missed day cannot be re-fetched through this page; the date-wise endpoint can fetch a past date (see "Retry result"), and that is how Phase 2 plans to catch up missed nights. Whether Phase 2 also keeps the daily raw file is a separate call (see README, N4).
+One warm-up GET plus one page request, 2 MCX requests. Guard limits, enforced by `RateGuard` and shared across runs: 10 seconds between MCX requests, at most 12 MCX requests per IST day, stop on a 403 or 404, then a 600 second cooldown. Never loop retries against MCX. The page returns today's snapshot only, so a missed day cannot be re-fetched through this page; the date-wise endpoint can fetch a past date (see "Retry result"), and that is how Phase 2 plans to catch up missed nights. The catch-up runs after a new snapshot and, since 2026-12-16, on the later daily runs too (at most 4 past dates per run, 12 MCX requests per IST day in all). Whether Phase 2 also keeps the daily raw file is a separate call (see README, N4).
 
 To fetch one past date (one warm-up plus one request, the same guard): `uv run --frozen python -X utf8 scripts/source_spike.py mcx-bhavcopy-past --date YYYY-MM-DD --date-format dd/mm/yyyy`.
 

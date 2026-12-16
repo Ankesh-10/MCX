@@ -429,13 +429,16 @@ def test_all_sources_fail(tmp_path):
 def test_skipped_is_not_failure(tmp_path):
     world = World.in_(tmp_path)
     assert world.run() == EXIT_OK  # stores the snapshot for Friday 2026-12-11
-    assert world.run("scheduler") == EXIT_OK  # same day: MCX is not asked again
+    assert world.run("scheduler") == EXIT_OK  # same day: the page is not asked again (WR-06: the catch-up continues)
 
     mcx = world.rows(
         "SELECT status, reason FROM fetch_log WHERE source = 'mcx_bhavcopy' ORDER BY log_id"
     )
     assert [(r["status"], r["reason"]) for r in mcx] == [("ok", None), ("skipped", "snapshot_stored")]
-    assert len(world.mcx_sessions) == 1  # the second run never built an MCX session
+    # WR-06 (2026-12-16): the second run asks no page, only 4 more past dates; run 1 asked 4 after the page
+    catchup = world.rows("SELECT label FROM fetch_log WHERE source = 'mcx_bhavcopy_catchup' ORDER BY log_id")
+    assert len(catchup) == 8 and len({r["label"] for r in catchup}) == 8
+    assert [url for session in world.mcx_sessions for url in session.gets].count(BHAVCOPY_PAGE_URL) == 1
     assert world.rows("SELECT status FROM fetch_runs ORDER BY run_id") == [{"status": "ok"}] * 2
 
 

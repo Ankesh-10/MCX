@@ -11,9 +11,13 @@ One StepResult per run. The order of work is fixed:
 5. one warm-up plus one page request through the shared guard and fetcher, never retried;
 6. save the raw page gzipped BEFORE parsing (D-05), then validate it with ``parse_page``;
 7. store every FUTCOM row (D-04) and log weekdays that look missed (D-02).
-8. only after a NEW snapshot was stored: the 30-day catch-up (D-02, D-03), a few past dates
-   through the date-wise endpoint, newest first, inside the MCX request budget (``run_catchup``).
-   The D-01 retry on 2026-12-15 showed that endpoint answers past dates, so it is built.
+8. the 30-day catch-up (D-02, D-03), a few past dates through the date-wise endpoint, newest
+   first, inside the MCX request budget (``run_catchup``): after a NEW snapshot was stored, and
+   (Ankesh, 2026-12-16, 02-REVIEW WR-06) on the later daily runs whose page step skipped with
+   ``snapshot_stored``, so the budget of the day is used and a backlog drains faster. At most 4
+   per run and never more than the 12 MCX requests of the IST day (the RateGuard cap), with the
+   same reserve, spacing and cooldowns. The D-01 retry on 2026-12-15 showed that endpoint
+   answers past dates, so it is built.
 
 A 403, a 404 or a page without the bhavcopy-data div starts the long MCX cooldown; 429, 5xx,
 a timeout or a connection error start the short one. Either way ``ctx.mcx_stopped`` is set and
@@ -188,17 +192,28 @@ def _failure(ctx: RunContext, fetched) -> StepResult:
 
 
 def run_bhavcopy(ctx: RunContext) -> list[StepResult]:
-    """Fetch, archive, validate and store today's snapshot, then (after a NEW one) catch up.
+    """Fetch, archive, validate and store today's snapshot, then catch up on missed past dates.
 
-    The first result is the page; the catch-up results, if any, follow it. The catch-up never
-    runs when the page step skipped, failed, was blocked or showed no new date.
+    The first result is the page; the catch-up results, if any, follow it. The catch-up runs
+    after a NEW snapshot and on a run whose page step skipped because today's snapshot is
+    already stored (``snapshot_stored``; Ankesh, 2026-12-16, WR-06). It never runs when the page
+    step failed, was blocked, showed no new date or skipped for any other reason, nor while the
+    MCX guard is cooling down or ``ctx.mcx_stopped`` is set.
     """
     page = _run(ctx)
     results = [page]
-    if page.status == "ok" and page.reason is None and not ctx.mcx_stopped:
+    new_snapshot = page.status == "ok" and page.reason is None
+    later_run = page.status == "skipped" and page.reason == "snapshot_stored"
+    if (new_snapshot or later_run) and not ctx.mcx_stopped:
         today = datetime.fromtimestamp(ctx.clock(), IST).date()
         try:
-            results.extend(run_catchup(ctx, today))
+            if later_run and ctx.guards["mcx"].next_allowed_at() > ctx.clock():
+                return results  # MCX is cooling down from an earlier run: ask nothing
+            catchup = run_catchup(ctx, today)
+            if later_run:
+                # nothing to ask on a later run: the old-gap note was already logged by the first run
+                catchup = [r for r in catchup if r.reason != "no_candidates"]
+            results.extend(catchup)
         except Exception as exc:  # the page result must survive whatever the catch-up does
             ctx.mcx_stopped = True
             results.append(StepResult(
@@ -533,7 +548,8 @@ def _catchup_one(ctx: RunContext, day: date, today: date) -> tuple[StepResult, b
 def run_catchup(ctx: RunContext, today: date) -> list[StepResult]:
     """Fill recently missed bhavcopy days, newest first, a few per run (D-03).
 
-    Call only after the page step stored a new snapshot. At most
+    Call after the page step stored a new snapshot, or on a later run of a day whose snapshot is
+    already stored (WR-06, 2026-12-16). Whatever the run, at most
     min(CATCHUP_MAX_PER_RUN, requests left today - CATCHUP_RESERVE) past dates are asked, each
     once, through the shared guard. A holiday answer (no rows) is remembered and the next date
     is tried. Any block (403, 404, a failed envelope), an error or an unusable answer stops the

@@ -30,6 +30,7 @@ from mcx_research.pipeline import bhavcopy as step
 from mcx_research.pipeline.bhavcopy import (
     BHAVCOPY_PAGE_URL,
     CATCHUP_MAX_PER_RUN,
+    CATCHUP_RESERVE,
     CATCHUP_WINDOW_DAYS,
     PAST_URL,
     UNUSABLE_MAX_ATTEMPTS,
@@ -455,13 +456,117 @@ def test_budget_request_spacing_goes_through_guard(env):
 # --------------------------------------------------------------------------- #
 
 
-def test_skipped_page_step_runs_no_catchup(env):
-    # a snapshot for the expected session is stored (Monday 12-14), so the page step skips
-    snap = parse_past_response(past_body(date(2026, 12, 14)), requested=date(2026, 12, 14))
+def store_expected_session(env, day: date = date(2026, 12, 14)) -> None:
+    """A page snapshot for the expected session is stored, so the page step skips (snapshot_stored)."""
+    snap = parse_past_response(past_body(day), requested=day)
     store_snapshot(env.conn, snap, raw_file=None, raw_sha256=None)
+
+
+def test_later_run_with_stored_snapshot_continues_the_catchup(env):
+    """02-REVIEW WR-06 (Ankesh, 2026-12-16): replaces the old rule that a skipped page step runs
+    no catch-up. The page is not asked; up to 4 missing past dates are, newest first."""
+    store_expected_session(env)
+    results = env.run(ist(2026, 12, 15), None)
+    assert statuses(results) == [
+        (None, "skipped", "snapshot_stored"),
+        ("2026-12-11", "ok", None),
+        ("2026-12-10", "ok", None),
+        ("2026-12-09", "ok", None),
+        ("2026-12-08", "ok", None),
+    ]
+    assert env.page_gets == 0
+    assert env.past_params == ["11/12/2026", "10/12/2026", "09/12/2026", "08/12/2026"]
+    assert len(env.past_params) <= CATCHUP_MAX_PER_RUN
+    assert env.mcx_state()["count"] == 4  # four past requests, no page, no warm-up
+    assert not any(r.bad for r in results)
+
+
+def test_day_total_never_exceeds_the_cap_across_runs(env):
+    """The 08:00 run (page + 4 past), the 14:00 run (4 past) and the 20:30 and log-on runs share
+    the one 12-request IST-day cap; the catch-up keeps CATCHUP_RESERVE back."""
+    first = env.run(ist(2026, 12, 15, 8, 0), date(2026, 12, 14))
+    assert first[0].reason is None and len(env.past_params) == 4
+    used_after_first = env.mcx_state()["count"]
+    assert used_after_first == 2 + 4  # warm-up, page, four past dates
+
+    env.run(ist(2026, 12, 15, 14, 0), None)
+    assert env.page_gets == 0 and len(env.past_params) == 4
+    assert env.mcx_state()["count"] == 10
+
+    # 2 requests left, the reserve is 2: nothing more is asked by the later runs
+    for moment in (ist(2026, 12, 15, 20, 30), ist(2026, 12, 15, 23, 0)):
+        results = env.run(moment, None)
+        assert env.requests == []
+        assert [(r.status, r.reason) for r in results[1:]] == [("skipped", "catchup_budget")]
+        assert not any(r.bad for r in results)
+        assert env.mcx_state()["count"] == 10
+    assert env.mcx_state()["count"] <= 12
+    assert env.guards["mcx"].remaining_today() == CATCHUP_RESERVE
+
+    # eight distinct past dates over the day, none asked twice
+    asked = [r["label"] for r in env.conn.execute(
+        "SELECT label FROM fetch_log WHERE source = 'mcx_bhavcopy_catchup' AND label IS NOT NULL"
+    ).fetchall()]
+    assert len(asked) == 8 and len(set(asked)) == 8
+
+    # a new IST day starts a new count
+    env.run(ist(2026, 12, 16, 8, 0), None)
+    assert env.mcx_state()["count"] <= 12
+
+
+def test_later_run_never_exceeds_the_cap_when_the_day_is_nearly_used(env):
+    store_expected_session(env)
+    for _ in range(9):  # 9 requests already used today: 3 left, reserve 2, so one past date
+        env.guards["mcx"].acquire()
+    env.run(ist(2026, 12, 15), None)
+    assert env.past_params == ["11/12/2026"]
+    assert env.mcx_state()["count"] == 10
+
+
+def test_later_run_after_a_block_does_no_catchup(env):
+    """A cooldown from an earlier run (the guard persists it) stops the later-run catch-up."""
+    store_expected_session(env)
+    env.guards["mcx"].record_block("http_403")
     results = env.run(ist(2026, 12, 15), None)
     assert [(r.source, r.status, r.reason) for r in results] == [("mcx_bhavcopy", "skipped", "snapshot_stored")]
     assert env.requests == []
+
+
+def test_run_with_mcx_stopped_does_no_catchup_even_with_a_stored_snapshot(env):
+    store_expected_session(env)
+    ctx = env.make_ctx()
+    ctx.mcx_stopped = True
+    results = run_bhavcopy(ctx)
+    assert [(r.status, r.reason) for r in results] == [("skipped", "snapshot_stored")]
+    assert env.requests == []
+
+
+def test_page_step_skipped_for_another_reason_runs_no_catchup(env):
+    """Only snapshot_stored lets a skipped page step catch up: a missing watchlist item or the
+    no-new-date cap does not."""
+    env.conn.execute("UPDATE watchlist_items SET enabled = 0")
+    env.conn.commit()
+    results = env.run(ist(2026, 12, 15), None)
+    assert [(r.status, r.reason) for r in results] == [("skipped", "no_enabled_mcx_item")]
+    assert env.requests == []
+
+
+def test_page_blocked_by_an_earlier_failure_then_a_later_run_does_no_catchup(env):
+    first = env.run(ist(2026, 12, 15, 8, 0), None, page_answer=FakeResponse(403))
+    assert [(r.status, r.reason) for r in first] == [("blocked", "http_403")]
+    second = env.run(ist(2026, 12, 15, 8, 1), date(2026, 12, 14))
+    assert [(r.source, r.status, r.reason) for r in second] == [("mcx_bhavcopy", "blocked", "guard_cooldown")]
+    assert env.requests == []
+
+
+def test_no_candidates_means_no_request_on_a_later_run(env):
+    store_expected_session(env)
+    for day in catchup_candidates(date(2026, 12, 15), set()):
+        record_no_data(env.conn, day.isoformat(), raw_file=None, raw_sha256=None)
+    results = env.run(ist(2026, 12, 15), None)
+    assert [(r.status, r.reason) for r in results] == [("skipped", "snapshot_stored")]
+    assert env.requests == []
+    assert env.guards["mcx"].remaining_today() == 12  # nothing was counted
 
 
 @pytest.mark.parametrize(
@@ -631,8 +736,9 @@ def test_server_state_answers_write_no_ledger_row(env, answer, reason, cooldown)
     assert env.mcx_state()["blocked_until"] == env.now + cooldown
     assert env.ctx.mcx_stopped
 
-    # the same night (cooldown running) nothing is asked; next night the same date is first again
-    again = env.run(ist(2026, 12, 15, 9, 0), date(2026, 12, 14))
+    # a minute later (cooldown running) nothing is asked, not even by the later-run catch-up
+    # (WR-06); next night the same date is first again
+    again = env.run(ist(2026, 12, 15, 8, 1), date(2026, 12, 14))
     assert env.past_params == []
     assert [(r.source, r.status) for r in again] == [("mcx_bhavcopy", "skipped")]
     env.run(ist(2026, 12, 16), date(2026, 12, 15))

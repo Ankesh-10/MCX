@@ -49,6 +49,7 @@ findings:
   total: 18
   necessity: 0
 status: issues_found
+rereviewed: 2026-12-16
 ---
 
 # Phase 2: Code Review Report
@@ -173,7 +174,7 @@ def _watched_modules():
 **Issue:** `run_bhavcopy` runs `run_catchup` only when the page step stored a NEW snapshot. The 14:00 / 20:30 / log-on runs skip with `snapshot_stored`, so a day normally spends 6 of the 12 allowed MCX requests, and a missed week is repaired at 4 days per night. If the new-snapshot run happens while MCX is blocked or the page step fails that day, no catch-up happens at all that day. With a 30-day window and 4 per night this still converges, but an outage of more than about 25 weekdays loses days to the window while budget sat unused.
 **Fix:** Run the catch-up whenever MCX is not stopped and candidates exist (it already has its own budget and `CATCHUP_RESERVE`), independent of the page result; keep the "never after a page failure" rule via `ctx.mcx_stopped`. At minimum, let the later daily runs continue the backlog.
 
-**Status: DEFERRED (2026-12-16): needs Ankesh's decision.** Running the catch-up on the later daily runs changes locked decision D-03 in 02-CONTEXT.md ("each night, after today's snapshot ... a few per night"). Proposal: when today's snapshot is already stored, let the 14:00/20:30/log-on runs continue the catch-up within the same budget and reserve (at most 4 per run, 12 per IST day).
+**Status: FIXED (2026-12-16) by Ankesh's decision (YES to the proposal).** When today's page snapshot is already stored (page step skipped with `snapshot_stored`), the 14:00 / 20:30 / log-on runs continue the past-date catch-up within the same budget and reserve: at most 4 per run, never more than 12 MCX requests per IST day (the RateGuard cap), `CATCHUP_RESERVE`, the 10 s spacing and all cooldowns kept. No catch-up after a page failure or block, with `ctx.mcx_stopped`, while the guard is cooling down, or when the page step skipped for another reason. D-03 in 02-CONTEXT.md carries the amendment. Tests: `test_later_run_with_stored_snapshot_continues_the_catchup` (replaces the old `test_skipped_page_step_runs_no_catchup`), `test_day_total_never_exceeds_the_cap_across_runs`, `test_later_run_never_exceeds_the_cap_when_the_day_is_nearly_used`, `test_later_run_after_a_block_does_no_catchup`, `test_run_with_mcx_stopped_does_no_catchup_even_with_a_stored_snapshot`, `test_page_step_skipped_for_another_reason_runs_no_catchup`, `test_page_blocked_by_an_earlier_failure_then_a_later_run_does_no_catchup`, `test_failed_or_blocked_page_runs_no_catchup`, `test_no_candidates_means_no_request_on_a_later_run`. Two older tests changed with the rule: `test_server_state_answers_write_no_ledger_row` (the same-day cooldown check now runs one minute later, because a later run after the cooldown now catches up) and `test_skipped_is_not_failure` in test_update_isolation.py (the second run now asks 4 more past dates, still no second page).
 
 ### WR-07: Official-feed and Google 5xx/403 failures never start a cooldown
 
@@ -266,3 +267,95 @@ def _watched_modules():
 _Reviewed: 2026-12-15_
 _Reviewer: Claude (gsd-code-reviewer)_
 _Depth: standard_
+
+
+## Re-review 2026-12-16 (incremental, after fixes)
+
+**Depth:** standard. **Diff base:** `git diff cb0fe66 HEAD`. **Method:** read every changed hunk, read the unchanged code it depends on (`RunContext.mcx_session`, `RateGuard`, `mcxdata.session._build_session`), traced the WR-06 path, and ran the touched test modules offline (188 passed).
+
+**Files reviewed:**
+- `scripts/register_nightly_task.ps1`
+- `src/mcx_research/loaders/mcx_bhavcopy.py`
+- `src/mcx_research/loaders/mcx_quirks.py`
+- `src/mcx_research/pipeline/bhavcopy.py`
+- `src/mcx_research/pipeline/feeds.py`
+- `src/mcx_research/pipeline/news.py`
+- `src/mcx_research/pipeline/update.py`
+- `src/mcx_research/store/events.py`
+- `src/mcx_research/store/events_cli.py`
+- `src/mcx_research/store/futures.py`
+- `src/mcx_research/store/migrations/007_events_guards_trim.sql`
+- `tests/conftest.py`, `tests/test_bhavcopy_catchup.py`, `tests/test_db_guards.py`, `tests/test_events_import.py`, `tests/test_no_destructive_sql.py`, `tests/test_review_fixes_02.py`, `tests/test_update_bat_behaviour.py`, `tests/test_update_isolation.py`
+
+**Verdict on the earlier fixes:** CR-02, WR-01 (ledger attempt counting and retry), WR-02, WR-03, WR-04, WR-05, WR-07, WR-08, IN-05, IN-07, IN-08 and the Phase 1 fixes (events ISO date check, possible-duplicate report, whole-text destructive-SQL scan, migration 007) are correct as written; no regression found. CR-01 is correct for the shapes it handles but opens a new risk (WR-R1). WR-06 is NOT fully correct: the later-run catch-up skips the guard for the MCX warm-up request (CR-R1).
+
+### CR-R1: Later-run catch-up makes an uncounted, unspaced MCX warm-up request (WR-06 regression)
+
+**File:** `src/mcx_research/pipeline/bhavcopy.py:482` (call site), `src/mcx_research/pipeline/bhavcopy.py:207-213` (new path), `src/mcx_research/pipeline/common.py:73-83` (contract)
+**Issue:** `RunContext.mcx_session()` creates the session lazily, and creating it makes the warm-up GET to mcxindia.com (`mcxdata.session._build_session` calls `_warmup`; the docstring of `mcx_session()` says "call `guards["mcx"].acquire()` first, so the warm-up is counted and rate-limited"). On the new-snapshot path the page step does `mcx.acquire()` and then `ctx.mcx_session()`, so the warm-up is counted. On the new `later_run` path the page step returns early (`snapshot_stored`), so the session does not exist yet, and `_catchup_one` evaluates `ctx.mcx_session()` as an argument of `fetch(...)` BEFORE `before_request=mcx.acquire` runs. Result: every later run that asks at least one past date sends one real MCX request that is not counted against the 12/IST-day cap, is not spaced by the 10 s guard, and is not covered by the `CATCHUP_RESERVE` arithmetic (`budget = min(4, left - 2)` assumes every request is counted). The tests hide it: the fake session factory makes no warm-up, and `test_later_run_with_stored_snapshot_continues_the_catchup` even asserts "four past requests, no page, no warm-up" (`count == 4`), which is false for the real factory. Worst case on a busy day (several later runs plus manual runs) the real total is the counted 10 plus one warm-up per later run, above the 12/day rule and eating the reserve. A second defect on the same line: a failure while building the session (network down, curl_cffi error) is raised outside any `try`, so it reaches `run_catchup`'s generic handler as `catchup_crashed`, no `record_block` cooldown is written, and the next run repeats it, whereas `_run` records `session_failed` with the soft cooldown. `_build_session` can also try up to three warm-ups (curl_cffi, cloudscraper, requests) when the first one fails, all uncounted.
+**Fix:** Count the warm-up before creating the session, and reserve it in the budget.
+```python
+# common.py
+@property
+def has_mcx_session(self) -> bool:
+    return self._mcx_session is not None
+
+# bhavcopy.py, run_catchup(): reserve one request for the warm-up when no session exists yet
+needs_warmup = not ctx.has_mcx_session
+budget = CATCHUP_MAX_PER_RUN if left is None else min(
+    CATCHUP_MAX_PER_RUN, left - CATCHUP_RESERVE - (1 if needs_warmup else 0)
+)
+
+# bhavcopy.py, _catchup_one(): build the session through the guard, like _run does
+if not ctx.has_mcx_session:
+    try:
+        mcx.acquire()                 # counts and spaces the warm-up
+        session = ctx.mcx_session()
+    except GuardRefused as exc:
+        return _stop(ctx, _cresult(day, "blocked", "guard_refused", one_line(exc))), False
+    except Exception as exc:
+        mcx.record_block("session_failed", cooldown_s=MCX_SOFT_COOLDOWN_S)
+        return _stop(ctx, _cresult(day, "error", "session_failed",
+                                   one_line(f"{type(exc).__name__}: {exc}"))), False
+else:
+    session = ctx.mcx_session()
+```
+Make the test factory count a warm-up request through a fake session (as the real one does) and change the later-run tests to expect `count == 5` for the first later run, plus a test that a later run with `left == 3` asks nothing (3 - reserve 2 - warm-up 1 = 0).
+
+### WR-R1: CR-01 fix turns an unobserved holiday answer into a repeating hard block that stalls all older gaps
+
+**File:** `src/mcx_research/loaders/mcx_bhavcopy.py:295-300`, `src/mcx_research/pipeline/bhavcopy.py:513-519`
+**Issue:** `parse_past_response` now raises `bad_envelope` for any `IsSuccess` that is not exactly `true`, and `_catchup_one` answers every non-per-date validation reason with `mcx.record_block(...)` (600 s hard cooldown), no ledger row, `keep_going=False`. 02-12-SUMMARY.md says a real holiday answer was never observed and that MCX may answer one as `IsSuccess: false` with `Data: null` (the Phase 1 spike treated that exact shape as "no rows"). If that is how a weekday holiday (Republic Day, Diwali, Christmas: usually one or two inside the 30-day window) is answered, then every run (up to 4 a day) asks that date first among the older gaps, gets `bad_envelope`, starts a hard cooldown, records nothing, and stops. All older gaps behind that date are never reached until the holiday leaves the 30-day window, and each run is reported as `blocked`/partial. The same happens for any other date MCX answers with a failed envelope persistently. CR-01's intent (a failure must not become `no_data`) is right, but "block, never record" has no exit for a permanent answer.
+**Fix:** Give a failed envelope the same bounded retry that WR-01 gave unusable days. When `IsSuccess` is false and `Data` is null or empty and the HTTP status was 200, do not start the hard cooldown; record the date with `record_unusable(..., reason="bad_envelope", attempted_on=today)`, so it is retried after 3 days at most 3 times (`retryable_unusable`) and then given up, and let the run keep going to the next older date only when the previous attempts for that date already exist (or stop for the run as today, but without the cooldown). Keep a block for the cases that are not a clean empty answer (`Data` carrying rows with `IsSuccess` false, an unknown `Message`). Add a test for a repeated `{"IsSuccess": false, "Data": null}` date that checks the older gaps are reached on a later night.
+
+### IN-R1: `_live_db_untouched` excuse for a scheduled run is weaker than it looks
+
+**File:** `tests/conftest.py:248-257`
+**Issue:** `_scheduled_run_since` tests `b"update start" in tail and b"started_by=scheduler" in tail` as two independent substring checks, so a tail with a manual `started_by=cli` start line and any other `started_by=scheduler` text matches. A scheduled run that began before the pytest session (its start line is before the saved offset) and writes the database during the session is not excused, so the false failure the fix targets can still occur. Conversely, a real test that reached the live database during an overlapping scheduled run is now only a warning.
+**Fix:** Match one line with a regex such as `rb"update start[^\n]*started_by=scheduler"`, and also look at the last start line before the offset together with its end line (`update end`) to see whether that run was still active.
+
+### IN-R2: A broken stand-in venv turns into a skip in the update.bat test
+
+**File:** `tests/test_update_bat_behaviour.py:80-83`
+**Issue:** `test_python_exit_code_and_arguments_reach_the_caller` calls `pytest.skip` when the stub line is missing from the log. If `update.bat` stops forwarding output or the exit code reaches the log wrongly, the test skips instead of failing, so the guarantee Task Scheduler relies on is only tested where the cloned launcher happens to work.
+**Fix:** Skip only on the `_fake_venv` precondition; if the log exists but lacks the stub line, fail with the captured output.
+
+### IN-R3: Dead code left after the `to_float` change, and an unguarded huge-integer path
+
+**File:** `src/mcx_research/loaders/mcx_quirks.py:96-118`
+**Issue:** `to_float` never returns infinity now, so the `number in (float("inf"), float("-inf"))` test in `to_int` is dead. `float(value)` for a Python int with hundreds of digits (valid JSON) still raises `OverflowError` out of `to_float` (the string branch is guarded by the `ValueError` handler, the int branch is not); the catch-up would report it as a `parse_error` block for that night.
+**Fix:** Drop the dead comparison and catch `OverflowError` in the numeric branch (`try: number = float(value) except OverflowError: return None`).
+
+### IN-R4: A retried unusable date drops the reference to its earlier raw file
+
+**File:** `src/mcx_research/store/futures.py:189-194`
+**Issue:** On a repeat failure `record_unusable` overwrites `raw_file` and `raw_sha256` with the newest answer. The earlier raw file stays on disk, but nothing in the ledger points to it any more. No stored data is lost, but the raw archive can no longer be traced from the ledger for the first failure.
+**Fix:** Keep the first raw file (update only when `raw_file` is currently NULL), or append the earlier name to the note.
+
+### Re-review summary
+
+New findings: 1 critical (CR-R1), 1 warning (WR-R1), 4 info (IN-R1 to IN-R4). Open critical or warning findings after this pass: CR-R1 and WR-R1 (the items marked DEFERRED in the first review stay deferred). Overall status: `issues_found`.
+
+_Re-reviewed: 2026-12-16_
+_Reviewer: Claude (gsd-code-reviewer)_
+_Depth: standard (incremental)_
