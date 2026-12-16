@@ -1,7 +1,9 @@
 """Curated events: read the CSV, import it idempotently, list it in order."""
 
 import csv
+import difflib
 import hashlib
+import re
 import sqlite3
 import unicodedata
 from dataclasses import dataclass, field
@@ -28,6 +30,20 @@ EARLIEST_EVENT_DATE = date(2016, 1, 1)
 MAX_TITLE = 300
 MAX_NOTES = 2000
 MAX_URL = 2000
+# Titles at or above this similarity (difflib ratio of normalised titles) on the
+# same date are reported as a possible duplicate. A warning only, never a block.
+DUPLICATE_TITLE_SIMILARITY = 0.6
+
+# Shape check before date.fromisoformat: on Python 3.11+ fromisoformat also accepts
+# ISO week dates such as 2026-W01-1 (10 characters), which the table CHECK refuses.
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z", re.ASCII)
+
+
+def parse_iso_date(text: str) -> date:
+    """Parse exactly YYYY-MM-DD (ASCII digits); raise ValueError otherwise."""
+    if not _ISO_DATE.match(text):
+        raise ValueError(f"not YYYY-MM-DD: {text!r}")
+    return date.fromisoformat(text)
 
 
 @dataclass(frozen=True)
@@ -48,6 +64,9 @@ class ImportReport:
     filled: int = 0
     conflicts: list[str] = field(default_factory=list)
     rejected: list[tuple[int, str]] = field(default_factory=list)
+    # WR-05: new rows that sit next to an older stored event (same date, similar
+    # title or same source_url). Informational: the import is not blocked.
+    possible_duplicates: list[str] = field(default_factory=list)
 
     def summary_line(self) -> str:
         return (
@@ -63,6 +82,33 @@ def normalise_title(title: str) -> str:
         " " if unicodedata.category(ch)[0] in ("P", "S") else ch for ch in text
     )
     return " ".join(text.split())
+
+
+def _possible_duplicate_of(
+    conn: sqlite3.Connection, row: EventRow, key: str, max_old_id: int
+) -> list[str]:
+    """Messages for stored events (from before this import) that row may duplicate."""
+    new_title = normalise_title(row.title)
+    new_url = clean_value(row.source_url)
+    notes = []
+    for old in conn.execute(
+        "SELECT event_id, title, source_url FROM events "
+        "WHERE date = ? AND event_key <> ? AND event_id <= ?",
+        (row.date, key, max_old_id),
+    ):
+        same_url = new_url is not None and old["source_url"] == new_url
+        similar = (
+            difflib.SequenceMatcher(None, new_title, normalise_title(old["title"])).ratio()
+            >= DUPLICATE_TITLE_SIMILARITY
+        )
+        if similar or same_url:
+            why = "same date, similar title" if similar else "same date, same source_url"
+            notes.append(
+                f"line {row.line_no}: possible duplicate of stored event "
+                f"#{old['event_id']} '{old['title']}' ({why}); titles and dates are "
+                "identities, so an edited row adds a new event"
+            )
+    return notes
 
 
 def event_key(date_text: str, title: str) -> str:
@@ -87,9 +133,7 @@ def read_events_csv(
             values = {k: (v or "").strip() for k, v in raw.items() if k is not None}
             date_text = values["date"]
             try:
-                if len(date_text) != 10:
-                    raise ValueError
-                date.fromisoformat(date_text)
+                parse_iso_date(date_text)
             except ValueError:
                 rejected.append(
                     (line_no, f"line {line_no}: bad date '{date_text}' (need YYYY-MM-DD)")
@@ -115,7 +159,7 @@ def validate_row(row: EventRow, today_ist: date) -> str | None:
     """Return None if the row is acceptable, else the reason it is rejected."""
     prefix = f"line {row.line_no}: "
     try:
-        when = date.fromisoformat(row.date)
+        when = parse_iso_date(row.date)
     except ValueError:
         return f"{prefix}bad date '{row.date}' (need YYYY-MM-DD)"
     if when < EARLIEST_EVENT_DATE or when > today_ist:
@@ -169,6 +213,7 @@ def import_events(
     recorded_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     conn.execute("BEGIN IMMEDIATE")
     try:
+        max_old_id = conn.execute("SELECT COALESCE(MAX(event_id), 0) FROM events").fetchone()[0]
         for row in rows:
             incoming = {
                 "category": clean_value(row.category.lower()),
@@ -193,6 +238,9 @@ def import_events(
             )
             if cur.rowcount:
                 report.inserted += 1
+                report.possible_duplicates.extend(
+                    _possible_duplicate_of(conn, row, key, max_old_id)
+                )
                 continue
             stored = conn.execute(
                 "SELECT category, source_url, notes FROM events WHERE event_key = ?",

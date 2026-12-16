@@ -56,6 +56,10 @@ src/mcx_research/     The Python package
 tests/                pytest tests
 ```
 
+## Events seed
+
+`data/events_seed.csv` is the curated list of key events. In the seed, the **date and the title are the identity of an event**. Fixing a typo in a title, rewording it beyond case and punctuation, or changing a date does not edit the stored event: the import adds a new event next to the old one, and stored events are never deleted. The import prints `possible duplicate: ...` when a new row shares a date with an older, similar event, so you can spot this. Fill-in of blank category, source_url and notes on an existing row still works. A way to retire a stored event is not built yet.
+
 ## Development
 
 ```powershell

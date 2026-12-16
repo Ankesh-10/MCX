@@ -38,6 +38,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(report.summary_line())
             for conflict in report.conflicts:
                 print(f"conflict: {conflict}")
+            for note in report.possible_duplicates:
+                print(f"possible duplicate: {note}")
             for _line_no, reason in report.rejected:
                 print(f"rejected: {reason}")
             return 1 if report.rejected else 0

@@ -65,6 +65,43 @@ def test_blanking_is_refused(tmp_path, column, blank):
     assert _all_rows(conn) == before
 
 
+@pytest.mark.parametrize("column", ["category", "source_url", "notes"])
+@pytest.mark.parametrize("blank", [" ", "\t", "  \t\r\n "])
+def test_whitespace_blanking_is_refused(tmp_path, column, blank):
+    # WR-08 (phase 01 review): migration 007 closes the gap where 002 accepted ' '.
+    conn = _seeded(tmp_path)
+    before = _all_rows(conn)
+    with pytest.raises(sqlite3.IntegrityError, match="never blanked"):
+        conn.execute(f"UPDATE events SET {column} = ? WHERE event_id = 1", (blank,))
+    assert _all_rows(conn) == before
+
+
+def test_trim_guard_migration_is_applied(tmp_path):
+    conn = connect(tmp_path / "t.db")
+    assert max(m.number for m in load_migrations()) >= 7
+    names = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")
+    }
+    assert "events_no_blank_trim" in names
+
+
+def test_stored_whitespace_counts_as_blank_and_can_be_filled(tmp_path):
+    conn = _seeded(tmp_path)
+    # A whitespace-only value already in the table (written before 007 existed, or
+    # by an INSERT) is blank, so it may still be filled with a real value.
+    conn.execute(
+        "INSERT INTO events(event_key, date, category, title, source_url, notes, "
+        "origin, recorded_at) VALUES ('k', '2020-04-01', ' ', 'Ws event', '\t', ' ', "
+        "'seed', '2020-04-01T00:00:00+00:00')"
+    )
+    row_id = conn.execute("SELECT event_id FROM events WHERE event_key = 'k'").fetchone()[0]
+    conn.execute("UPDATE events SET notes = ? WHERE event_id = ?", ("filled", row_id))
+    conn.execute("UPDATE events SET category = 'rbi' WHERE event_id = ?", (row_id,))
+    assert conn.execute(
+        "SELECT notes FROM events WHERE event_id = ?", (row_id,)
+    ).fetchone()[0] == "filled"
+
+
 @pytest.mark.parametrize("column", ["date", "title"])
 def test_identity_rewrite_refused(tmp_path, column):
     conn = _seeded(tmp_path)

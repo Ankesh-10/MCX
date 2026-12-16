@@ -110,6 +110,68 @@ def test_bad_rows_rejected_with_reason(tmp_path):
     assert list_events(conn) == []
 
 
+def test_iso_week_date_is_a_line_rejection_not_a_crash(tmp_path, capsys):
+    # WR-04 (phase 01 review): 2026-W01-1 is 10 characters and date.fromisoformat
+    # accepts it, but the table CHECK refuses it and used to raise IntegrityError.
+    conn = connect(tmp_path / "t.db")
+    csv_path = _write(
+        tmp_path,
+        "2026-W01-1,rbi,Week date row,https://example.org/1,\n"
+        "2020-01-01,rbi,Good row,https://example.org/2,\n",
+    )
+    report = import_events(conn, csv_path)
+    assert report.inserted == 0
+    assert len(report.rejected) == 1
+    assert "line 2" in report.rejected[0][1] and "bad date" in report.rejected[0][1]
+    assert list_events(conn) == []
+    # validate_row shares the same shape check.
+    reason = validate_row(
+        EventRow(7, "2026-W01-1", "rbi", "t", "", ""), date(2026, 12, 1)
+    )
+    assert reason is not None and "bad date" in reason
+    # The CLI reports it as a rejected line and returns 1 instead of a traceback.
+    db = tmp_path / "cli.db"
+    assert main(["--db", str(db), "import", "--csv", str(csv_path)]) == 1
+    assert "bad date" in capsys.readouterr().out
+
+
+def test_edited_seed_title_is_reported_as_possible_duplicate(tmp_path, capsys):
+    # WR-05 (phase 01 review): the title is part of the identity, so editing it adds
+    # a new event. The import says so, and still imports (it warns, never blocks).
+    conn = connect(tmp_path / "t.db")
+    first = _write(tmp_path, "2020-05-01,duty,Budget cut,https://example.org/1,\n", "a.csv")
+    first_report = import_events(conn, first)
+    assert first_report.inserted == 1 and first_report.possible_duplicates == []
+    edited = _write(
+        tmp_path, "2020-05-01,duty,Budget cut duty,https://example.org/9,\n", "b.csv"
+    )
+    report = import_events(conn, edited)
+    assert report.inserted == 1 and report.rejected == []
+    assert len(report.possible_duplicates) == 1
+    note = report.possible_duplicates[0]
+    assert "line 2" in note and "'Budget cut'" in note and "similar title" in note
+    assert len(list_events(conn)) == 2
+    # Same date and same source_url, but a clearly different title, is reported too.
+    same_url = _write(
+        tmp_path, "2020-05-01,duty,Wholly unrelated words,https://example.org/1,\n", "c.csv"
+    )
+    assert "same source_url" in import_events(conn, same_url).possible_duplicates[0]
+    # A different date is never a duplicate, and neither are two similar rows that
+    # arrive together in one fresh file (only older stored events count).
+    other_day = _write(
+        tmp_path, "2020-05-02,duty,Budget cut duty,https://example.org/5,\n", "d.csv"
+    )
+    assert import_events(conn, other_day).possible_duplicates == []
+    fresh = connect(tmp_path / "fresh.db")
+    assert import_events(fresh, _write(tmp_path, THREE_ROWS, "e.csv")).possible_duplicates == []
+    # The CLI prints the warning and still exits 0.
+    db = tmp_path / "cli.db"
+    assert main(["--db", str(db), "import", "--csv", str(first)]) == 0
+    capsys.readouterr()
+    assert main(["--db", str(db), "import", "--csv", str(edited)]) == 0
+    assert "possible duplicate:" in capsys.readouterr().out
+
+
 def test_seed_file_header():
     first = EVENTS_SEED.read_text(encoding="utf-8-sig").splitlines()[0]
     assert first == "date,category,title,source_url,notes"
