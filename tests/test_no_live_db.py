@@ -24,6 +24,7 @@ CONNECT_RES = (
 NEVER_SCANNED = {"conftest.py", "test_no_live_db.py"}
 NAME_ALLOWED = {
     "test_skeleton.py": "compares the constant, never opens it",
+    "test_calendar.py": "asserts the analysis modules never name it, never opens it",
 }
 
 
