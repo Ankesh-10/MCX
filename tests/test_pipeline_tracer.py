@@ -450,6 +450,7 @@ def test_step_result_and_context_shapes():
     ]
     assert list(RunContext.__dataclass_fields__)[6:] == [
         "clock", "raw_root", "mcx_session_factory", "mcx_stopped", "_mcx_session",
+        "yahoo_history",
     ]
     assert list(Deps.__dataclass_fields__) == [
         "connect", "session_factory", "guards_factory", "load_watchlist", "clock", "sleep",

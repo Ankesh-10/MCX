@@ -29,6 +29,38 @@ source = "mcx"
 symbol = "NICKEL"
 enabled = false
 
+# Yahoo daily series (real Close plus dividends and splits, never Adj Close). The first run takes
+# the whole history; later runs refetch the last 10 trading days.
+[instruments.usdinr]
+source = "yahoo"
+symbol = "INR=X"  # USD/INR, struck about 04:30 IST the next day
+enabled = true
+
+[instruments.hindalco]
+source = "yahoo"
+symbol = "HINDALCO.NS"  # Hindalco Industries, NSE
+enabled = true
+
+[instruments.nalco]
+source = "yahoo"
+symbol = "NATIONALUM.NS"  # National Aluminium Company, NSE
+enabled = true
+
+[instruments.vedanta]
+source = "yahoo"
+symbol = "VEDL.NS"  # Vedanta, NSE
+enabled = true
+
+[instruments.nifty_metal]
+source = "yahoo"
+symbol = "^CNXMETAL"  # Nifty Metal index
+enabled = true
+
+[instruments.nifty50]
+source = "yahoo"
+symbol = "^NSEI"  # Nifty 50 index
+enabled = true
+
 # Official announcement feeds, archived as the feeds showed them. PIB is stored unfiltered (all
 # ministries); the app filters at read time.
 [feeds.rbi_press]

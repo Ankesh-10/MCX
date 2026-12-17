@@ -113,6 +113,12 @@ def test_seed_instruments_copied(tmp_db):
         "instrument:mcx_zinc": 0,
         "instrument:mcx_lead": 0,
         "instrument:mcx_nickel": 0,
+        "instrument:usdinr": 1,
+        "instrument:hindalco": 1,
+        "instrument:nalco": 1,
+        "instrument:vedanta": 1,
+        "instrument:nifty_metal": 1,
+        "instrument:nifty50": 1,
     }
     symbols = {
         r["item_key"]: r["params"]

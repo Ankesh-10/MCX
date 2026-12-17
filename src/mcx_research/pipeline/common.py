@@ -69,6 +69,7 @@ class RunContext:
     mcx_session_factory: Callable[[], Any] | None = None
     mcx_stopped: bool = False
     _mcx_session: Any = field(default=None, repr=False)
+    yahoo_history: Callable | None = None  # fetch(symbol, exchange_tz, *, start) -> frame; None = loaders.yahoo.fetch_daily
 
     def mcx_session(self) -> Any:
         """The MCX session, created once per run on first use.
