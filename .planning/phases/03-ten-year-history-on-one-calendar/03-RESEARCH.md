@@ -558,13 +558,16 @@ def daily_returns(aligned: pd.DataFrame, dividends: pd.Series | None = None,
 | A6 | Spot "due after 18:30 IST" timing rule | Pattern 3 | A late publication waits for the next run; the window heals it |
 | A7 | Pre-2016 00:15-00:50 IST sessions belong to the IST date (D-01 locks IST dating anyway) | Pitfall 1 | Possibly the prior day's close published after midnight; only 6 rows, all pre-2016 |
 
-## Open Questions
+## Open Questions (RESOLVED)
 
 1. **Re-basing after a split floods `value_revisions` once per split.**
    - What we know: D-05 rejected Adj Close storage because of the same flooding, but dividends happen yearly while splits are rare.
    - Recommendation: accept it as a one-off and mention it to Ankesh in the plan summary. If he objects, the alternative is a `price_basis` column so the old rows stay as they are, which costs more complexity.
+   - RESOLVED: accepted as a one-off per split (orchestrator default at plan time, recorded as an assumption in 03-01; implemented in 03-05; stated to Ankesh in the 03-08 README text).
 2. **Should the 2005-11-12 bad print be seeded as a break?** D-07 says flag only. Recommendation: let the flagger catch it (it doubles as a test) and leave the decision to Ankesh through the CLI.
+   - RESOLVED: not seeded as a break; the flagger flags 2005-11-12 and 2005-11-14 for Ankesh's review (03-06).
 3. **Combined 2005→today single request:** untested, so stay with the two proven ranges.
+   - RESOLVED: two proven ranges, 2005-01-01..2015-12-31 and 2016-01-01..today (03-04).
 
 ## Environment Availability
 
