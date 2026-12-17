@@ -14,6 +14,22 @@ Research tool for personal use, not investment advice.
 - fetched_at_utc: `2026-12-12T11:47:13Z`
 - kept: the original envelope (`IsSuccess`, `Message`, `Data`, `Metadata`) with `Data` cut from 4,496 rows to 31: the 5 earliest rows of 2016, every row from 2019-02-26 to 2019-03-04 (the 2019-03-04 date has no rows in the capture), every row from 2021-02-24 to 2021-03-03, one weekend-dated row (08 Nov 2026, a Sunday), and the latest 5 rows (07 to 11 Dec 2026). Original order (newest first) is kept.
 
+### tests/fixtures/mcx_spot/pre2016_trimmed.json
+
+- fixture sha256: `166a0f45ff6b3a003e339fd11d7ee23849c33d29f22d59f954ed851d1d57900a`
+- source raw_file: `mcx_spot/mcx-spot-pre2016_20261212T114723_64c4ac.json` (manifest source `mcx-spot-pre2016`)
+- source sha256: `1bf6fa1032ea07fbee19799176d089dac1e6626c1e5fa35fa6319bcf78475739`
+- fetched_at_utc: `2026-12-12T11:47:23Z`
+- kept: the original envelope (`IsSuccess`, `Message`, `Data`, `Metadata`) with `Data` cut from 9,121 rows to 22 whole rows in original order (newest first): every row dated 2005-11-08 to 2005-11-16 (India date; includes the Saturday 12 Nov 2005 print of 287.00), every row of 2006-02-01 (includes the 00:20 IST session whose UTC date is 2006-01-31), every row of 2009-12-22 (includes the 00:15 pair 303 ms apart and the 11:08 pair), and every row of one ordinary Saturday, 2010-09-18. Written with CRLF line endings. No value changed.
+
+### tests/fixtures/mcx_spot/known_dates_trimmed.json
+
+- fixture sha256: `1195f2867638fca3d812f950168f04aa10c76b4c0324e55d6e19a2d1ee57b2dd`
+- source raw_file: `mcx_spot/mcx-spot-archive_20261212T114713_ada5f7.json` (manifest source `mcx-spot-archive`)
+- source sha256: `bb8312e30d097f3d6a986efc733f0362f7565685d483d83192ed967de1b9a0d9`
+- fetched_at_utc: `2026-12-12T11:47:13Z`
+- kept: the original envelope with `Data` cut from 4,496 rows to 13 whole rows in original order: every row dated (India date) 2019-02-27 to 2019-03-05 (no row exists for 2019-03-04, so its absence is meaningful), 2021-02-26, 2021-03-01 and 2026-11-08 (a Sunday). Written with CRLF line endings. No value changed.
+
 ### tests/fixtures/mcx_spot/recent.json
 
 - fixture sha256: `a3b3566ff23924e9886e2f39756bdd572550414292153af5f6208bc9984dbc27`
@@ -85,6 +101,22 @@ Source: `yfinance.download` captures from plan 01-06 (one `ok` capture per ticke
 - source sha256: `1eb25162759f0dcd2041ed15533932b48208a30ded0404575310ef02a3dd9e47`
 - fetched_at_utc: `2026-12-12T11:46:52Z`
 - kept: the header line as captured and 36 of 7766 data lines, whole lines in original order: the last 30 data lines (ending 2026-12-11); 0 line(s) with an empty or NaN Close in the capture (none, so none kept for that rule); every line dated 2026-04-27 to 2026-05-05 (6 lines). Line endings and number text are untouched.
+
+### tests/fixtures/yahoo/actions_VEDL_NS.csv
+
+- SYNTHETIC fixture (not a real capture; the never-edit rule applies to real captures only). Built for the Yahoo loader tests (plan 03-03).
+- fixture sha256: `9aebdc61fbd33d97d53f80f0e5b3b293100e0f25088ac0ab536a55b8494ffac0`
+- built from: the 36 committed lines of `yahoo/VEDL_NS.csv` (real OHLC values, unchanged), with two columns `Dividends` and `Stock Splits` appended (0.0 on every real line) as `yfinance` returns them with `actions=True`.
+- synthetic action values: a dividend of 11.0 on 2026-05-04 (real price line, invented dividend); one extra line `2026-12-12` with an empty Adj Close, Close, High, Low, Open and Volume and a dividend of 4.5 (a NaN-Close row that carries a dividend).
+- row counts: 36 real price lines + 1 synthetic line.
+
+### tests/fixtures/yahoo/actions_HINDALCO_NS.csv
+
+- SYNTHETIC fixture (not a real capture; the never-edit rule applies to real captures only). Built for the Yahoo loader tests (plan 03-03).
+- fixture sha256: `67984b50b8d9d815b263ec26a736f719fcff8c205d0d7881b5305b229b493403`
+- built from: the 30 committed lines of `yahoo/HINDALCO_NS.csv` (real OHLC values, unchanged), with `Dividends` and `Stock Splits` columns appended (0.0 on every real line).
+- synthetic action values: a dividend of 3.5 on 2026-11-02 and a stock split of 2.0 on 2026-11-11 (both invented).
+- row counts: 30 lines.
 
 ### tests/fixtures/yahoo/CNXMETAL.csv
 
