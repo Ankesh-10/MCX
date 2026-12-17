@@ -31,6 +31,45 @@ One update run collects the MCX futures bhavcopy (the daily snapshot that cannot
 | 2 | Everything failed, or the run crashed or `.venv` is missing |
 | 3 | Skipped because another update was already running |
 
+## History backfill and checks
+
+The history load puts about ten years of prices on one calendar so "why did aluminium move on this day?" can be answered from stored data. It loads:
+
+- **MCX aluminium spot** from 2005-11-08, labelled "MCX aluminium spot (indicative)". Every raw session is kept; the day's value is the latest session of that day, and the place (Mumbai, Thane, Raipur) is kept with it.
+- **Six Yahoo series:** USD/INR, Hindalco, NALCO, Vedanta, Nifty Metal and Nifty 50.
+
+**First load, run once:** close any other update, then in a terminal in the project folder run
+
+```
+update.bat --steps mcx_spot,yahoo
+```
+
+This uses 2 to 3 MCX requests and 6 Yahoo calls, with the same limits as the nightly run (a pause between requests and a daily cap, shared with the nightly update). It takes a few minutes. It is safe to stop and run again: finished chunks are remembered and it carries on. If a source blocks you or the daily cap is reached, do not retry in a loop. Wait for the cooldown or the next day and run the same command again. `update.bat` writes its output to `logs\update.log`, not to the screen.
+
+**Check what is stored** (this only reads, it never changes the database):
+
+```
+.venv\Scripts\python.exe -m mcx_research.store.history_report
+```
+
+It lists each series with its number of days, first and last date, the open review flags and the last fetch results. Running the load a second time should add no new rows for old dates; only the newest days may change.
+
+**Big-move flags.** After each load, any day where a series moved by more than its review size is listed as a flag for you to look at. A flag is only a note: nothing is blanked until you confirm it. Review them with:
+
+```
+.venv\Scripts\python.exe -m mcx_research.store.breaks_cli list-flags
+.venv\Scripts\python.exe -m mcx_research.store.breaks_cli confirm SERIES_KEY DATE --reason "why"
+.venv\Scripts\python.exe -m mcx_research.store.breaks_cli dismiss SERIES_KEY DATE --note "why"
+```
+
+Confirm means "this jump is not a real market move" (for example a place or contract change); the return on that day is then left blank. Dismiss means "this is a real move, leave it". A mistaken confirm is switched off with `deactivate-break`, nothing is deleted. `list-breaks` shows the confirmed ones.
+
+**Three break days are already recorded:** aluminium spot on 2019-03-01 (price location moved from Mumbai to Thane), aluminium spot on 2021-03-01 (Thane to Raipur), and Vedanta on 2026-04-30 (the price fell 64.9% in one day, cause not stated). Returns on those days are blank, because the step is a change in how the price is quoted, not a market move.
+
+**Stock splits.** When a company splits its shares, Yahoo rescales all its old prices. The app notices this (a new split, or the old prices no longer matching the stored ones) and fetches that ticker's whole history once again. The old stored prices are then revised once and the revisions are recorded. This is an assumption, not something tested on a real split yet, so check the fetch results in the report after the first split.
+
+How dates are lined up and how a daily return is worked out is written in [docs/calendar_and_returns.md](docs/calendar_and_returns.md).
+
 ## Folder layout
 
 ```
