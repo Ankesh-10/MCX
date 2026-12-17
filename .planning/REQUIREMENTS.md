@@ -10,9 +10,9 @@
 ### Data
 
 - [x] **DATA-01**: Every fetched price, headline and event is stored locally and kept forever, even if a source later stops working
-- [ ] **DATA-02**: User has ~10 years of daily MCX aluminium spot history, one value per trading day
+- [x] **DATA-02**: User has ~10 years of daily MCX aluminium spot history, one value per trading day
 - [ ] **DATA-03**: User has daily MCX aluminium futures data from the bhavcopy (near-month close and open interest) from the day collection starts, with each contract's raw rows kept
-- [ ] **DATA-04**: User has daily history for USD/INR, Hindalco, NALCO, Vedanta, Nifty Metal and Nifty 50
+- [x] **DATA-04**: User has daily history for USD/INR, Hindalco, NALCO, Vedanta, Nifty Metal and Nifty 50
 - [ ] **DATA-05**: User has an archive of Google News headlines from Indian searches (aluminium, Indian metal policy, RBI), with duplicates removed and both published and fetched times kept
 - [ ] **DATA-06**: User has an archive of RBI, PIB and SEBI announcements from their RSS feeds
 - [x] **DATA-07**: User has the curated events from `data/events_seed.csv` (2016 onwards) loaded, and re-importing does not create duplicates
@@ -138,9 +138,9 @@ Which phases cover which requirements. Updated during roadmap creation.
 | Requirement | Phase | Status |
 |-------------|-------|--------|
 | DATA-01 | Phase 1 | Complete |
-| DATA-02 | Phase 3 | Pending |
+| DATA-02 | Phase 3 | Complete |
 | DATA-03 | Phase 2 | Pending |
-| DATA-04 | Phase 3 | Pending |
+| DATA-04 | Phase 3 | Complete |
 | DATA-05 | Phase 2 | Pending |
 | DATA-06 | Phase 2 | Pending |
 | DATA-07 | Phase 1 | Complete |

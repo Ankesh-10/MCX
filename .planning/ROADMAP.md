@@ -16,7 +16,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 
 - [x] **Phase 1: Source Spike and Local Store** - Check every free Indian source live, install cleanly, and set up the local store with the curated events (completed 2026-12-16)
 - [ ] **Phase 2: Nightly Futures and News Collection** - The single update pipeline collects the bhavcopy, Google News and RBI/PIB/SEBI every night, unattended
-- [ ] **Phase 3: Ten-Year History on One Calendar** - Backfill MCX aluminium spot and the Indian market series, lined up on the MCX trading-day calendar
+- [x] **Phase 3: Ten-Year History on One Calendar** - Backfill MCX aluminium spot and the Indian market series, lined up on the MCX trading-day calendar (completed 2026-12-17)
 - [ ] **Phase 4: App Shell and Overview** - Choose the frontend; deliver the Overview page and one-click "Update all data"
 - [ ] **Phase 5: Tracking Page** - Turn sources on and off, add new ones after a test fetch, see coverage and the fetch log
 - [ ] **Phase 6: Prices Page** - Rebased comparison, candlesticks with averages, drawdown, open interest, seasonality, CSV download
@@ -117,7 +117,7 @@ Decimal phases appear between their surrounding integers in numeric order.
   2. User has daily history for USD/INR, Hindalco, NALCO, Vedanta, Nifty Metal and Nifty 50 over the same period, and the nightly run keeps every series current
   3. Any set of tracked series can be lined up on the MCX trading-day calendar using a documented rule for holidays and gaps: short gaps are carried forward only up to a fixed limit, and nothing is filled silently beyond it. Daily returns come from one shared module
   4. Checks on known dates confirm that each series lands on the correct MCX trading day, with no shift from time zones, and a backfill that stops halfway can be resumed without duplicating data
-**Plans**: 7/8 plans executed
+**Plans**: 8/8 plans complete
 Plans:
 **Wave 1**
 - [x] 03-01-PLAN.md — Migration 008 (history tables, daily spot view, seeds) and the spot, price and series stores
@@ -133,7 +133,7 @@ Plans:
 - [x] 03-07-PLAN.md — Wire steps into the update, --steps option, aligned/returns loaders, known-date checks
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 03-08-PLAN.md — History report, README, and the first live backfill with Ankesh present
+- [x] 03-08-PLAN.md — History report, README, and the first live backfill with Ankesh present
 
 ### Phase 4: App Shell and Overview
 **Goal**: The user opens the app in a browser on the PC, sees on one Overview page where aluminium stands and what is going on, and can update all data with one click
@@ -281,7 +281,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 →
 |-------|----------------|--------|-----------|
 | 1. Source Spike and Local Store | 11/11 | Complete    | 2026-12-16 |
 | 2. Nightly Futures and News Collection | 14/14 | In Progress | - |
-| 3. Ten-Year History on One Calendar | 7/8 | In Progress | - |
+| 3. Ten-Year History on One Calendar | 8/8 | Complete    | 2026-12-17 |
 | 4. App Shell and Overview | 0/TBD | Not started | - |
 | 5. Tracking Page | 0/TBD | Not started | - |
 | 6. Prices Page | 0/TBD | Not started | - |
