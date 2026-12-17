@@ -16,7 +16,7 @@
     {
       "number": "3",
       "name": "Ten-Year History on One Calendar",
-      "status": "pending"
+      "status": "complete"
     },
     {
       "number": "4",
@@ -61,8 +61,8 @@
   ],
   "next": {
     "command": "/gsd-progress --next",
-    "label": "Advance to the next step",
-    "reason": "Phase 3 of 11 · 9% · executing"
+    "label": "Advance to the next step (verify)",
+    "reason": "Phase 2 of 11 · 18% · ready to verify"
   },
-  "updated_at": "2026-12-17T10:04:07.178Z"
+  "updated_at": "2026-12-17T11:46:44.869Z"
 }
