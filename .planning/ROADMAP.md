@@ -117,12 +117,12 @@ Decimal phases appear between their surrounding integers in numeric order.
   2. User has daily history for USD/INR, Hindalco, NALCO, Vedanta, Nifty Metal and Nifty 50 over the same period, and the nightly run keeps every series current
   3. Any set of tracked series can be lined up on the MCX trading-day calendar using a documented rule for holidays and gaps: short gaps are carried forward only up to a fixed limit, and nothing is filled silently beyond it. Daily returns come from one shared module
   4. Checks on known dates confirm that each series lands on the correct MCX trading day, with no shift from time zones, and a backfill that stops halfway can be resumed without duplicating data
-**Plans**: 8 plans
+**Plans**: 3/8 plans executed
 Plans:
 **Wave 1**
-- [ ] 03-01-PLAN.md — Migration 008 (history tables, daily spot view, seeds) and the spot, price and series stores
-- [ ] 03-02-PLAN.md — Shared calendar alignment and returns module, with the documented rule
-- [ ] 03-03-PLAN.md — MCX spot parser, Yahoo loader and offline fixtures
+- [x] 03-01-PLAN.md — Migration 008 (history tables, daily spot view, seeds) and the spot, price and series stores
+- [x] 03-02-PLAN.md — Shared calendar alignment and returns module, with the documented rule
+- [x] 03-03-PLAN.md — MCX spot parser, Yahoo loader and offline fixtures
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 03-04-PLAN.md — MCX spot step: two-chunk ledgered backfill and 14-day nightly window
@@ -281,7 +281,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 →
 |-------|----------------|--------|-----------|
 | 1. Source Spike and Local Store | 11/11 | Complete    | 2026-12-16 |
 | 2. Nightly Futures and News Collection | 14/14 | In Progress | - |
-| 3. Ten-Year History on One Calendar | 0/TBD | Not started | - |
+| 3. Ten-Year History on One Calendar | 3/8 | In Progress | - |
 | 4. App Shell and Overview | 0/TBD | Not started | - |
 | 5. Tracking Page | 0/TBD | Not started | - |
 | 6. Prices Page | 0/TBD | Not started | - |
