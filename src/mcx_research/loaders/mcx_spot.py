@@ -20,6 +20,7 @@ Research tool for personal use, not investment advice.
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime, timezone
 
@@ -91,8 +92,14 @@ def parse_archive(obj: object, product: str = "ALUMINIUM") -> tuple[list[dict], 
             warnings.append(f"row {index} has no readable /Date(ms)/ value; skipped")
             continue
         price = to_float(raw.get("todaysSpotPrice"))
-        if price is None or price <= 0:
+        if price is None or not math.isfinite(price) or price <= 0:
             warnings.append(f"row {index} ({raw.get('FormattedDate')}) has no positive price; skipped")
+            continue
+        location = str(raw.get("location") or "").strip().upper()
+        unit = raw.get("unit")
+        unit = unit.strip() if isinstance(unit, str) else ""
+        if not location or not unit:
+            warnings.append(f"row {index} ({raw.get('FormattedDate')}) has no location or unit; skipped")
             continue
         ist_date = ist_date_from_epoch_ms(ms)
         ist_time = datetime.fromtimestamp(ms / 1000, timezone.utc).astimezone(IST).strftime("%H:%M:%S")
@@ -108,8 +115,8 @@ def parse_archive(obj: object, product: str = "ALUMINIUM") -> tuple[list[dict], 
                 "session_ms": ms,
                 "ist_date": ist_date,
                 "ist_time": ist_time,
-                "location": str(raw.get("location") or "").strip().upper(),
-                "unit": raw.get("unit"),
+                "location": location,
+                "unit": unit,
                 "price": price,
                 "change_raw": raw.get("change"),
                 "change_sign": raw.get("_changeSign"),
@@ -131,4 +138,16 @@ def parse_archive(obj: object, product: str = "ALUMINIUM") -> tuple[list[dict], 
         ):
             continue  # the same publication seen twice
         kept.append(row)
-    return kept, warnings
+
+    # One row per session_ms (the table key): the last row seen for an instant wins, the rest warn.
+    # `kept` is sorted and the sort is stable, so "last" means last in the archive's own order.
+    unique: dict[int, dict] = {}
+    for row in kept:
+        earlier = unique.get(row["session_ms"])
+        if earlier is not None:
+            warnings.append(
+                f"session_ms {row['session_ms']} appears twice ({earlier['location']} {earlier['price']} "
+                f"and {row['location']} {row['price']}); the last one is kept"
+            )
+        unique[row["session_ms"]] = row
+    return list(unique.values()), warnings

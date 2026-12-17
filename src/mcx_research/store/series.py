@@ -119,14 +119,16 @@ def add_break(
 
 
 def deactivate_break(conn: sqlite3.Connection, series_key: str, break_date: str) -> None:
-    """Switch a break off. The row stays."""
+    """Switch a break off. The row stays. Raises ValueError when no active break matches."""
     _check_date(break_date)
     conn.execute("BEGIN IMMEDIATE")
     try:
-        conn.execute(
-            "UPDATE return_breaks SET active = 0 WHERE series_key = ? AND break_date = ?",
+        cur = conn.execute(
+            "UPDATE return_breaks SET active = 0 WHERE series_key = ? AND break_date = ? AND active = 1",
             (series_key, break_date),
         )
+        if cur.rowcount != 1:
+            raise ValueError(f"no active break for {series_key} on {break_date}")
         conn.execute("COMMIT")
     except BaseException:
         conn.execute("ROLLBACK")
@@ -175,10 +177,12 @@ def confirm_flag(
     conn.execute("BEGIN IMMEDIATE")
     try:
         found = conn.execute(
-            "SELECT 1 FROM move_flags WHERE series_key = ? AND flag_date = ?", (series_key, flag_date)
+            "SELECT status FROM move_flags WHERE series_key = ? AND flag_date = ?", (series_key, flag_date)
         ).fetchone()
         if found is None:
             raise ValueError(f"no flag for {series_key} on {flag_date}")
+        if found[0] != "open":
+            raise ValueError(f"flag for {series_key} on {flag_date} is already {found[0]}, not open")
         _add_break_in_tx(conn, series_key, flag_date, reason, source, "confirmed_flag")
         conn.execute(
             "UPDATE move_flags SET status = 'confirmed_break' WHERE series_key = ? AND flag_date = ?",
@@ -193,17 +197,28 @@ def confirm_flag(
 def dismiss_flag(
     conn: sqlite3.Connection, series_key: str, flag_date: str, note: str | None = None
 ) -> None:
-    """Mark a flag as reviewed and not a break. The row stays and is never reopened."""
+    """Mark an open flag as reviewed and not a break. The row stays and is never reopened.
+
+    Raises ValueError when there is no such flag or it is not open (a confirmed flag has an
+    active break; switch that off with deactivate_break instead).
+    """
     _check_date(flag_date)
     conn.execute("BEGIN IMMEDIATE")
     try:
         cur = conn.execute(
             "UPDATE move_flags SET status = 'dismissed', note = COALESCE(?, note) "
-            "WHERE series_key = ? AND flag_date = ?",
+            "WHERE series_key = ? AND flag_date = ? AND status = 'open'",
             (note, series_key, flag_date),
         )
         if cur.rowcount != 1:
-            raise ValueError(f"no flag for {series_key} on {flag_date}")
+            row = conn.execute(
+                "SELECT status FROM move_flags WHERE series_key = ? AND flag_date = ?",
+                (series_key, flag_date),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"no flag for {series_key} on {flag_date}")
+            hint = "; use deactivate-break" if row[0] == "confirmed_break" else ""
+            raise ValueError(f"flag for {series_key} on {flag_date} is already {row[0]}, not open{hint}")
         conn.execute("COMMIT")
     except BaseException:
         conn.execute("ROLLBACK")

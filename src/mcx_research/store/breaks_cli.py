@@ -55,6 +55,9 @@ def _fail(message: str) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     args = _build_parser().parse_args(argv)
+    # connect() creates, migrates and seeds a new file, so a mistyped path must be refused first
+    if not Path(args.db).is_file():
+        return _fail(f"database not found: {args.db}")
     conn = connect(args.db)
     try:
         cmd = args.command
