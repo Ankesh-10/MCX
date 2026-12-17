@@ -5,6 +5,10 @@ logs "another update is running" and exits with code 3 without touching a source
 database. Every run writes a start line and an end line to the log, so runs can be told apart
 in logs/update.log. The update never prompts for input (it runs unattended under Task Scheduler).
 
+``--steps a,b`` runs only the named steps (names from STEPS, validated before the lock), in STEPS
+order, under the same lock, run row and guards. It is how the first MCX spot backfill can start
+at once (``--steps mcx_spot,yahoo``) instead of waiting for the nightly order.
+
 Exit codes: 0 all ok, 1 partial (some source failed), 2 failed or crashed, 3 skipped because
 another run holds the lock.
 
@@ -36,8 +40,11 @@ from mcx_research.paths import UPDATE_LOCK
 from mcx_research.pipeline.bhavcopy import run_bhavcopy
 from mcx_research.pipeline.common import RunContext, StepResult
 from mcx_research.pipeline.feeds import run_feeds
+from mcx_research.pipeline.flags import run_flags
 from mcx_research.pipeline.news import run_news
 from mcx_research.pipeline.runlog import LOGGER_NAME, configure_logging, now_ist_text, one_line
+from mcx_research.pipeline.spot import run_spot
+from mcx_research.pipeline.yahoo import run_yahoo
 from mcx_research.store.runs import finish_run, log_fetch, pid_alive, reap_stale_runs, start_run
 from mcx_research.store.timeutil import utc_text
 from mcx_research.store.watchlist import sync_seed
@@ -172,14 +179,21 @@ class Deps:
     raw_root: Path | None = None  # None: paths.RAW_DIR, looked up when the MCX step saves a page
     network_probe: Callable[[], bool] | None = None  # None: default_network_probe, looked up at run start
     pid_alive: Callable[[int], bool] = pid_alive  # liveness of an older run row's process
+    yahoo_history: Callable | None = None  # None: loaders.yahoo.fetch_daily, resolved by the Yahoo step
 
 
-# Source order: mcx -> rss -> google_news (RESEARCH Pattern 5). MCX goes first because its data
-# cannot be recovered and the PC may sleep mid-run; every step is isolated, so its failure
-# never stops the feeds. Google News goes last: it is the slowest (8 s between searches) and
-# the one most likely to be rate-limited. Read at call time by run_update.
+# Source order: mcx_bhavcopy -> mcx_spot -> yahoo -> move_flags -> feeds -> google_news.
+# The bhavcopy goes first because its data cannot be recovered and the PC may sleep mid-run. The
+# spot archive is second: it shares the MCX request budget, so when the budget is short it waits a
+# day rather than starving the bhavcopy. Yahoo is third. move_flags reads what both data steps
+# just stored, so it comes after them. Then the official feeds, and Google News last: the slowest
+# (8 s between searches) and the one most likely to be rate-limited. Every step is isolated, so a
+# failure never stops the others. Read at call time by run_update.
 STEPS: list[tuple[str, Callable[[RunContext], list[StepResult]]]] = [
     ("mcx_bhavcopy", run_bhavcopy),
+    ("mcx_spot", run_spot),
+    ("yahoo", run_yahoo),
+    ("move_flags", run_flags),
     ("feeds", run_feeds),
     ("google_news", run_news),
 ]
@@ -204,7 +218,9 @@ def _run_status(results: list[StepResult]) -> str:
     return "failed" if bad == ran else "partial"
 
 
-def run_update(started_by: str = "cli", *, deps: Deps | None = None) -> int:
+def run_update(
+    started_by: str = "cli", *, deps: Deps | None = None, steps: Sequence[str] | None = None
+) -> int:
     """One update: sync the watchlist, run every step isolated, log each result, close the run.
 
     A failing source or a crashing step becomes a fetch_log row with a reason and never stops
@@ -214,8 +230,18 @@ def run_update(started_by: str = "cli", *, deps: Deps | None = None) -> int:
     second line of defence the stale-run reaper touches only older 'running' rows whose process
     is gone (stored pid not alive and not this process), so a caller that forgot the lock cannot
     mark a live run interrupted.
+
+    ``steps`` limits the run to the named steps (kept in STEPS order); None runs all of them. An
+    unknown name raises ValueError before anything is opened.
     """
     deps = deps if deps is not None else Deps()
+    selected = list(STEPS)  # looked up at call time so tests can replace STEPS
+    if steps is not None:
+        known = [name for name, _ in selected]
+        unknown = [name for name in steps if name not in known]
+        if unknown:
+            raise ValueError(f"unknown step(s): {', '.join(unknown)}; known: {', '.join(known)}")
+        selected = [(name, step) for name, step in selected if name in set(steps)]
     log = logging.getLogger(LOGGER_NAME)
     conn = deps.connect()
     session = None
@@ -263,6 +289,7 @@ def run_update(started_by: str = "cli", *, deps: Deps | None = None) -> int:
         ctx = RunContext(
             conn=conn, run_id=run_id, session=session, guards=guards, started_by=started_by, log=log,
             clock=deps.clock, raw_root=deps.raw_root, mcx_session_factory=deps.mcx_session_factory,
+            yahoo_history=deps.yahoo_history,
         )
         results: list[StepResult] = []
 
@@ -299,7 +326,7 @@ def run_update(started_by: str = "cli", *, deps: Deps | None = None) -> int:
             failed_seed.reason = "seed_unreadable"
             record(failed_seed, at, t0)
 
-        for name, step in list(STEPS):
+        for name, step in selected:
             t0, at = time.monotonic(), utc_text()
             try:
                 step_results = step(ctx)
@@ -328,6 +355,20 @@ def run_update(started_by: str = "cli", *, deps: Deps | None = None) -> int:
     return {"ok": EXIT_OK, "partial": EXIT_PARTIAL, "failed": EXIT_FAILED}[status]
 
 
+def _parse_steps(text: str) -> list[str]:
+    """argparse type for --steps: comma separated names, each one of STEPS (checked at parse time)."""
+    known = [name for name, _ in STEPS]
+    names = [part.strip() for part in text.split(",") if part.strip()]
+    if not names:
+        raise argparse.ArgumentTypeError(f"no step names given; choose from: {', '.join(known)}")
+    unknown = [name for name in names if name not in known]
+    if unknown:
+        raise argparse.ArgumentTypeError(
+            f"unknown step(s): {', '.join(unknown)}; choose from: {', '.join(known)}"
+        )
+    return names
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m mcx_research.pipeline.update",
@@ -339,21 +380,32 @@ def build_parser() -> argparse.ArgumentParser:
         default="cli",
         help="who started this run (written to the log and the fetch log)",
     )
+    parser.add_argument(
+        "--steps",
+        type=_parse_steps,
+        default=None,
+        metavar="NAMES",
+        help="run only these steps, comma separated, from: "
+        + ", ".join(name for name, _ in STEPS)
+        + " (default: all, in that order)",
+    )
     return parser
 
 
-def _default_run(started_by: str) -> int:
+def _default_run(started_by: str, steps: Sequence[str] | None = None) -> int:
     """The run that main() uses when none is passed: the real pipeline. main() looks this
     function up at call time, and this function looks up run_update at call time, so tests can
     replace either."""
-    return run_update(started_by)
+    if steps is None:
+        return run_update(started_by)
+    return run_update(started_by, steps=steps)
 
 
 def main(
     argv: Sequence[str] | None = None,
     *,
     lock_path: Path = UPDATE_LOCK,
-    run: Callable[[str], int] | None = None,
+    run: Callable[..., int] | None = None,
     stream=None,
 ) -> int:
     """Run one update under the run lock and return the exit code (0, 1, 2 or 3)."""
@@ -388,7 +440,10 @@ def main(
         try:
             # Looked up through the module globals at call time so tests can replace it.
             runner = run if run is not None else globals()["_default_run"]
-            result = runner(args.started_by)
+            if args.steps is None:
+                result = runner(args.started_by)  # one-argument runners keep working
+            else:
+                result = runner(args.started_by, steps=args.steps)
             code = result if result in (EXIT_OK, EXIT_PARTIAL, EXIT_FAILED) else EXIT_FAILED
             if code != result:
                 logger.error("run returned an unexpected result %r; treated as failed", result)

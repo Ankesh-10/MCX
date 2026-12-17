@@ -35,6 +35,7 @@ def test_malformed_url_is_that_items_error_and_other_feeds_run(tmp_path, bad_url
         }
     }
     world = World.in_(tmp_path, watchlist=watchlist)
+    world.steps = None  # STEPS is already limited to the feeds step by feeds_only_steps
     world.http.routes[FEED_URLS["sebi"]] = FakeResponse(200, FEED_BODIES["sebi"], "text/xml")
 
     world.run()  # must not raise

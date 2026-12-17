@@ -34,6 +34,9 @@ from mcx_research.pipeline.bhavcopy import (
 )
 from mcx_research.pipeline.common import RunContext
 from mcx_research.pipeline.update import EXIT_OK, EXIT_PARTIAL, Deps, run_update
+
+# Plan 03-07 added steps; these runs keep their original meaning (bhavcopy plus the feeds).
+ORIGINAL_STEPS = ("mcx_bhavcopy", "feeds", "google_news")
 from mcx_research.store.futures import latest_trade_date, near_month, store_snapshot
 from mcx_research.store.runs import count_fetches_since, log_fetch, start_run
 from mcx_research.store.timeutil import utc_text
@@ -535,13 +538,14 @@ def db_rows(tmp_path, sql, args=()):
 
 def test_steps_order():
     names = [name for name, _ in update.STEPS]
-    assert names[:2] == ["mcx_bhavcopy", "feeds"]
+    assert names[0] == "mcx_bhavcopy"  # first: its data cannot be recovered later
+    assert "feeds" in names
     assert dict(update.STEPS)["mcx_bhavcopy"] is run_bhavcopy
 
 
 def test_full_run_bhavcopy_and_feeds(tmp_path):
     deps, mcx_sessions = make_deps(tmp_path, [page()])
-    assert run_update("cli", deps=deps) == EXIT_OK
+    assert run_update("cli", deps=deps, steps=ORIGINAL_STEPS) == EXIT_OK
     assert [s.gets for s in mcx_sessions] == [[BHAVCOPY_PAGE_URL]]
 
     log = db_rows(tmp_path, "SELECT source, status, reason, rows_new FROM fetch_log ORDER BY log_id")
@@ -557,7 +561,7 @@ def test_full_run_bhavcopy_and_feeds(tmp_path):
 
 def test_mcx_block_does_not_stop_feeds(tmp_path):
     deps, mcx_sessions = make_deps(tmp_path, [FakeResponse(403)])
-    assert run_update("cli", deps=deps) == EXIT_PARTIAL
+    assert run_update("cli", deps=deps, steps=ORIGINAL_STEPS) == EXIT_PARTIAL
     assert mcx_sessions[0].gets == [BHAVCOPY_PAGE_URL]
     log = db_rows(tmp_path, "SELECT source, status, reason FROM fetch_log ORDER BY log_id")
     assert (log[0]["source"], log[0]["status"], log[0]["reason"]) == ("mcx_bhavcopy", "blocked", "http_403")
@@ -569,7 +573,7 @@ def test_mcx_block_does_not_stop_feeds(tmp_path):
 
 def test_mcx_crash_is_isolated(tmp_path):
     deps, _ = make_deps(tmp_path, [], factory_error=RuntimeError("no mcx session today"))
-    assert run_update("cli", deps=deps) == EXIT_PARTIAL
+    assert run_update("cli", deps=deps, steps=ORIGINAL_STEPS) == EXIT_PARTIAL
     log = db_rows(tmp_path, "SELECT source, status, reason, message FROM fetch_log ORDER BY log_id")
     assert (log[0]["source"], log[0]["status"]) == ("mcx_bhavcopy", "error")
     assert log[0]["reason"] in ("step_crashed", "session_failed")
@@ -583,7 +587,7 @@ def test_step_crash_inside_mcx_is_isolated(tmp_path, monkeypatch):
 
     monkeypatch.setattr(step, "fetch", boom)
     deps, _ = make_deps(tmp_path, [page()])
-    assert run_update("cli", deps=deps) == EXIT_PARTIAL
+    assert run_update("cli", deps=deps, steps=ORIGINAL_STEPS) == EXIT_PARTIAL
     log = db_rows(tmp_path, "SELECT source, status, reason FROM fetch_log ORDER BY log_id")
     assert (log[0]["source"], log[0]["status"], log[0]["reason"]) == ("mcx_bhavcopy", "error", "step_crashed")
     assert [r["status"] for r in log[1:]] == ["ok"] * 4
@@ -591,11 +595,11 @@ def test_step_crash_inside_mcx_is_isolated(tmp_path, monkeypatch):
 
 def test_second_run_same_day_costs_mcx_nothing(tmp_path):
     deps, first = make_deps(tmp_path, [page()])
-    assert run_update("cli", deps=deps) == EXIT_OK
+    assert run_update("cli", deps=deps, steps=ORIGINAL_STEPS) == EXIT_OK
     state_after_first = (tmp_path / "rate_state.json").read_text(encoding="utf-8")
 
     deps, second = make_deps(tmp_path, [page()], clock=TickClock(ist(2026, 12, 12, 14, 0)))
-    assert run_update("scheduler", deps=deps) == EXIT_OK
+    assert run_update("scheduler", deps=deps, steps=ORIGINAL_STEPS) == EXIT_OK
     assert second == []  # the MCX session was never even built
     assert json.loads((tmp_path / "rate_state.json").read_text(encoding="utf-8"))["mcx"]["count"] == 2
     assert state_after_first and len(first) == 1

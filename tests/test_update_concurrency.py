@@ -173,7 +173,10 @@ def child_run(
     return update.main(
         ["--started-by", "scheduler"],
         lock_path=Path(lock_path),
-        run=lambda started_by: update.run_update(started_by, deps=world.deps()),
+        # the "hold" step is not a named step, so a held run takes every step in STEPS (just that one)
+        run=lambda started_by: update.run_update(
+            started_by, deps=world.deps(), steps=None if hold_file is not None else world.steps
+        ),
         stream=io.StringIO(),
     )
 
@@ -317,6 +320,7 @@ def test_same_story_two_searches_once_end_to_end(tmp_path, monkeypatch):
         "search_b": {"query": QUERIES[1], "window_days": 7},
     }
     world = World.in_(tmp_path, watchlist={"searches": searches})
+    world.steps = None  # STEPS is replaced above by the one step under test
     assert world.run() == EXIT_OK
     assert len(world.http.gets) == 2  # one request per search, nothing else
 

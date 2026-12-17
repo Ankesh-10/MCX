@@ -383,7 +383,9 @@ def test_migration_006_header():
 
 
 def test_steps_order_ends_with_news():
-    assert [name for name, _ in update.STEPS] == ["mcx_bhavcopy", "feeds", "google_news"]
+    assert [name for name, _ in update.STEPS] == [
+        "mcx_bhavcopy", "mcx_spot", "yahoo", "move_flags", "feeds", "google_news",
+    ]
     assert dict(update.STEPS)["google_news"] is run_news
 
 
@@ -451,7 +453,7 @@ def test_429_stops_remaining_searches(tmp_path):
     watchlist["feeds"] = {"rbi_press": {"publisher": "RBI", "url": RBI_URL, "enabled": True}}
     deps = make_deps(tmp_path, both, watchlist=watchlist)
     clock = deps.test_clock
-    assert run_update("cli", deps=deps) == EXIT_PARTIAL
+    assert run_update("cli", deps=deps, steps=("mcx_bhavcopy", "feeds", "google_news")) == EXIT_PARTIAL  # the original steps
 
     google_gets = [u for u in both.gets if u != RBI_URL]
     assert google_gets == [search_url(QUERIES[0]), search_url(QUERIES[1])]  # nothing after the 429

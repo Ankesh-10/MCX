@@ -1,5 +1,11 @@
 """Isolation across every source, and the network wait at the start of a run (plan 02-13, UPD-03). Offline.
 
+Plan 03-07 added three steps (mcx_spot, yahoo, move_flags) to the nightly order. This module's
+original matrix, counts and exit-code assertions were written for the three original steps, so
+``World.run`` restricts its runs to ORIGINAL_STEPS through run_update's ``steps`` argument; no
+assertion was changed. The new steps have their own isolation tests at the end of the module,
+which run with ``steps`` set to the step under test plus the steps that must survive.
+
 ROADMAP criterion 3, shown in tests: for every source (the MCX bhavcopy, each official feed, a
 Google News search) and every way of failing (timeout, HTTP 500, an HTML page instead of data, a
 parser exception, a guard refusal), the other sources still store their rows, the failing source's
@@ -21,6 +27,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import pandas as pd
 import pytest
 
 from mcx_research.config import load_watchlist
@@ -32,7 +39,9 @@ from mcx_research.pipeline import bhavcopy as bhavcopy_step
 from mcx_research.pipeline import feeds as feeds_step
 from mcx_research.pipeline import news as news_step
 from mcx_research.pipeline import update
+from mcx_research.loaders.yahoo import YahooRateLimited
 from mcx_research.pipeline.bhavcopy import BHAVCOPY_PAGE_URL, PAST_URL
+from mcx_research.pipeline.spot import SPOT_URL
 from mcx_research.pipeline.update import (
     EXIT_FAILED,
     EXIT_OK,
@@ -48,6 +57,15 @@ FIXTURES = Path(__file__).parent / "fixtures"
 PAGE = (FIXTURES / "mcx_bhavcopy" / "page_trimmed.html").read_bytes()
 GNEWS = (FIXTURES / "rss" / "gnews.xml").read_bytes()
 JSON_TYPE = "application/json; charset=utf-8"
+SPOT_BODY = (FIXTURES / "mcx_spot" / "known_dates_trimmed.json").read_bytes()
+YAHOO_FIXTURES = {  # one real-shaped frame per seeded ticker (NALCO reuses the Hindalco frame)
+    "INR=X": "INR_X.csv",
+    "HINDALCO.NS": "HINDALCO_NS.csv",
+    "NATIONALUM.NS": "HINDALCO_NS.csv",
+    "VEDL.NS": "actions_VEDL_NS.csv",
+    "^CNXMETAL": "CNXMETAL.csv",
+    "^NSEI": "NSEI.csv",
+}
 EMPTY_PAST = json.dumps(
     {"IsSuccess": True, "Message": "Request was successful", "Data": [], "Metadata": None}
 ).encode()
@@ -68,6 +86,7 @@ QUERIES = [
     "India metal import duty policy",
     "RBI monetary policy",
 ]
+ORIGINAL_STEPS = ("mcx_bhavcopy", "feeds", "google_news")  # the steps this module's matrix was written for
 FAILING_SEARCH = 2  # the third search is the one that fails in the matrix
 SNAPSHOT_ROWS = 74  # FUTCOM rows in page_trimmed.html
 HEADLINES = 3  # items in gnews.xml
@@ -79,6 +98,11 @@ DATA_TABLES = (
     "news_headline_hits",
     "value_revisions",
 )
+
+
+def fixture_yahoo(symbol, exchange_tz, *, start=None):
+    """The fake Yahoo fetch: a committed fixture frame per ticker, never a request."""
+    return pd.read_csv(FIXTURES / "yahoo" / YAHOO_FIXTURES[symbol], index_col="Date", parse_dates=True)
 
 
 def ist(year, month, day, hour=8, minute=0) -> datetime:
@@ -142,10 +166,12 @@ class HttpSession:
 
 
 class McxSession:
-    """The MCX site: the page answer for the bhavcopy page, an empty answer (a holiday) for any past date."""
+    """The MCX site: the page answer for the bhavcopy page, an empty answer (a holiday) for any past
+    date and, since plan 03-07, ``spot_answer`` for the spot archive (None: not expected)."""
 
-    def __init__(self, page_answer):
+    def __init__(self, page_answer, spot_answer=None):
         self.page_answer = page_answer
+        self.spot_answer = spot_answer
         self.gets: list[str] = []
 
     def get(self, url, params=None, headers=None, timeout=None, allow_redirects=True):
@@ -156,6 +182,10 @@ class McxSession:
             return self.page_answer
         if url == PAST_URL:
             return FakeResponse(200, EMPTY_PAST, JSON_TYPE)
+        if url == SPOT_URL and self.spot_answer is not None:
+            if isinstance(self.spot_answer, Exception):
+                raise self.spot_answer
+            return self.spot_answer
         raise AssertionError(f"unexpected MCX GET {url}")
 
     def close(self):
@@ -210,6 +240,9 @@ class World:
         self.http = HttpSession(default_routes())
         self.mcx_sessions: list[McxSession] = []
         self.refuse: dict[str, int] = {}  # guard name -> which acquire() call is refused
+        self.steps: tuple[str, ...] | None = ORIGINAL_STEPS  # None: every step in STEPS
+        self.spot_answer = FakeResponse(200, SPOT_BODY, JSON_TYPE)  # the spot archive, every request
+        self.yahoo_history = fixture_yahoo  # the Yahoo fetch; replace it to make Yahoo fail
 
     @classmethod
     def in_(cls, tmp_path, **kwargs):
@@ -222,7 +255,7 @@ class World:
         return guards
 
     def _mcx_session(self):
-        session = McxSession(self.mcx_answer)
+        session = McxSession(self.mcx_answer, self.spot_answer)
         self.mcx_sessions.append(session)
         return session
 
@@ -237,10 +270,11 @@ class World:
             mcx_session_factory=self._mcx_session,
             raw_root=self.raw_root,
             network_probe=self.probe,
+            yahoo_history=self.yahoo_history,
         )
 
     def run(self, started_by: str = "cli") -> int:
-        return run_update(started_by, deps=self.deps())
+        return run_update(started_by, deps=self.deps(), steps=self.steps)
 
     def rows(self, sql: str, args=()) -> list[dict]:
         return query_rows(self.db_path, sql, args)
@@ -581,3 +615,74 @@ def test_default_probe_is_false_when_the_connect_fails(monkeypatch):
 
     monkeypatch.setattr(socket, "create_connection", refuse)
     assert default_network_probe() is False
+
+
+# --------------------------------------------------------------------------- #
+# Plan 03-07: the spot and Yahoo steps are isolated from every other step
+# --------------------------------------------------------------------------- #
+
+
+def _full_world(tmp_path) -> World:
+    world = World.in_(tmp_path)
+    world.steps = None  # every step, in STEPS order
+    return world
+
+
+def _assert_other_sources_stored(world: World, *, bhavcopy=True, spot=True, yahoo=True):
+    counts = world.counts()
+    assert (counts["mcx_futures_contracts"] == SNAPSHOT_ROWS) is bhavcopy
+    spot_rows = world.rows("SELECT COUNT(*) AS n FROM mcx_spot_sessions")[0]["n"]
+    assert (spot_rows > 0) is spot
+    bars = world.rows("SELECT COUNT(*) AS n FROM series_daily")[0]["n"]
+    assert (bars > 0) is yahoo
+    assert stored_announcements(world) == FEED_ROWS
+    assert counts["news_headlines"] == HEADLINES
+
+
+def test_spot_crash_leaves_yahoo_feeds_and_news_stored(tmp_path, monkeypatch):
+    def boom(ctx):
+        raise RuntimeError("spot exploded")
+
+    monkeypatch.setattr(
+        update, "STEPS", [(name, boom if name == "mcx_spot" else step) for name, step in update.STEPS]
+    )
+    world = _full_world(tmp_path)
+
+    assert world.run() == EXIT_PARTIAL
+
+    log = world.rows("SELECT source, status, reason FROM fetch_log ORDER BY log_id")
+    crashed = [r for r in log if r["source"] == "mcx_spot"]
+    assert [(r["status"], r["reason"]) for r in crashed] == [("error", "step_crashed")]
+    assert {"yahoo", "move_flags", "google_news", *FEED_URLS} <= {r["source"] for r in log}
+    _assert_other_sources_stored(world, spot=False)
+    assert world.rows("SELECT status FROM fetch_runs") == [{"status": "partial"}]
+
+
+def test_yahoo_rate_limit_leaves_feeds_and_news_stored(tmp_path):
+    def limited(symbol, exchange_tz, *, start=None):
+        raise YahooRateLimited("Too Many Requests")
+
+    world = _full_world(tmp_path)
+    world.yahoo_history = limited
+
+    assert world.run() == EXIT_PARTIAL
+
+    yahoo = world.rows("SELECT status, reason FROM fetch_log WHERE source = 'yahoo' ORDER BY log_id")
+    assert yahoo and {r["status"] for r in yahoo} == {"blocked"}
+    assert yahoo[0]["reason"] == "rate_limited"
+    _assert_other_sources_stored(world, yahoo=False)
+    assert world.rows("SELECT status FROM fetch_runs") == [{"status": "partial"}]
+
+
+def test_spot_html_block_does_not_stop_yahoo(tmp_path):
+    world = _full_world(tmp_path)
+    world.spot_answer = FakeResponse(200, b"<html><body>Just a moment...</body></html>", "text/html")
+
+    assert world.run() == EXIT_PARTIAL
+
+    spot = world.rows("SELECT status, reason FROM fetch_log WHERE source LIKE 'mcx_spot%' ORDER BY log_id")
+    assert spot and spot[0]["status"] == "blocked"
+    yahoo = world.rows("SELECT status FROM fetch_log WHERE source = 'yahoo'")
+    assert len(yahoo) == 6 and {r["status"] for r in yahoo} == {"ok"}
+    _assert_other_sources_stored(world, spot=False)
+    assert world.rows("SELECT status FROM fetch_runs") == [{"status": "partial"}]
