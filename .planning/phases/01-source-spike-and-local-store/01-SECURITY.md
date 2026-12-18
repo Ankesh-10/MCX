@@ -106,3 +106,11 @@ Register authored at plan time (`<threat_model>` blocks of 01-01 to 01-11). Audi
 - [x] `status: verified` set in frontmatter
 
 **Approval:** verified 2026-12-16
+
+## Security Audit 2026-12-18
+
+| Metric | Count |
+|---|---|
+| Threats found | 29 |
+| Closed | 29 |
+| Open | 0 |
