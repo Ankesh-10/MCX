@@ -1,7 +1,7 @@
 ---
 phase: 01
 source: 01-REVIEW.md
-updated: 2026-12-16
+updated: 2026-12-18
 ---
 
 # Phase 01 review disposition
@@ -28,3 +28,14 @@ updated: 2026-12-16
 | IN-08 | info | open | `upsert_rows` inserts all-blank rows; events import rejects any future-dated row for the whole file |
 | IN-09 | info | open | Redundant `busy_timeout` setting (necessity) |
 | IN-10 | info | open | Layout assumptions in `paths.py` and an interpreter-pinned test |
+
+## Re-review 2026-12-18 (incremental, 3 files since 8df8dcb)
+
+Source: the current `01-REVIEW.md`. The table above records the original 2026-12-16 review, which is kept in git history. The IDs below belong to the re-review and are not the same findings as the IDs above.
+
+| Finding | Severity | Disposition | Note |
+|---|---|---|---|
+| R2-WR-01 | warning | open | README says later daily runs refresh only news and feeds, and leaves MCX spot and Yahoo out of the sources list. Every run actually runs all six steps. |
+| R2-WR-02 | warning | open | `docs/sources/mcx_bhavcopy.md` lines 70 and 72 still call the page-relative URL untried and the `fromDate` format unknown. The retry result confirmed both. |
+| R2-IN-01 | info | open | In `mcx_quirks.py`, the `location_changes` loop variable `date` shadows the imported `date`. |
+| R2-IN-02 | info | open | `mcx_spot.py` duplicates the month map and parser now in `mcx_quirks.py`. |
